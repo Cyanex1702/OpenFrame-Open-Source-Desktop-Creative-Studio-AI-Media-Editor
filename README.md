@@ -1,53 +1,135 @@
-# OpenFrame
+<div align="center">
 
-### Free, open-source creative software with private, local AI.
+# 🎬 OpenFrame
+
+### Local-first video editing, visual design, and private AI — built for your desktop.
+
+**Create locally. Process natively. Keep your media on your machine.**
+
+<p>
+  <img alt="Version" src="https://img.shields.io/badge/version-0.12.0-informational?style=for-the-badge" />
+  <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-informational?style=for-the-badge" />
+  <img alt="License" src="https://img.shields.io/badge/license-Community%20Non--Commercial%20v1.0-important?style=for-the-badge" />
+</p>
+<p>
+  <img alt="React" src="https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=black" />
+  <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-local%20UI-3178C6?style=flat-square&logo=typescript&logoColor=white" />
+  <img alt="Rust" src="https://img.shields.io/badge/Rust-native%20core-000000?style=flat-square&logo=rust&logoColor=white" />
+  <img alt="Tauri" src="https://img.shields.io/badge/Tauri-2-24C8DB?style=flat-square&logo=tauri&logoColor=white" />
+  <img alt="FFmpeg" src="https://img.shields.io/badge/FFmpeg-native%20media-007808?style=flat-square&logo=ffmpeg&logoColor=white" />
+  <img alt="whisper.cpp" src="https://img.shields.io/badge/AI-whisper.cpp-7B61FF?style=flat-square" />
+</p>
+
+**No account required · No subscription required for permitted non-commercial use · No ads · No cloud upload required**
+
+[Features](#-feature-overview) • [Architecture](#-architecture) • [Local AI](#-local-ai-not-cloud-ai) • [Run locally](#-running-openframe-locally) • [License](#-license)
+
+</div>
+
+---
+
+## ✨ What is OpenFrame?
 
 **OpenFrame** is a local-first Windows desktop video editor and visual-design studio built with **React, TypeScript, Rust, Tauri, FFmpeg, and whisper.cpp**.
 
 It combines multitrack video editing, audio tools, visual design, local AI transcription, and native media processing in a single desktop application.
 
-**No account. No subscription. No ads. No cloud upload required.**
+> **Privacy is part of the architecture, not an optional mode.** Project media does not need to be uploaded to an OpenFrame server, and supported AI transcription can run locally.
 
-Your media stays on your computer, and AI transcription can run locally using Whisper models.
+### At a glance
+
+| | OpenFrame approach |
+|---|---|
+| 🧠 **AI** | Local speech-to-text through `whisper.cpp` |
+| 🔒 **Privacy** | Project media can stay on your computer |
+| 📴 **Offline workflow** | Editing, native processing, export, and installed AI models can work locally |
+| 🎬 **Video** | Multitrack timeline with native FFmpeg processing |
+| 🎨 **Design** | Multi-page SVG-based visual-design workspace |
+| 🔊 **Audio** | Real decoded waveforms, mixing, fades, beat detection, and voice-over |
+| 💾 **Projects** | Multiple sequences, autosave, recovery, and non-destructive editing |
+| 📜 **Licensing** | Source-available; non-commercial use permitted under the Community Non-Commercial License v1.0 |
 
 ---
 
-## Why OpenFrame?
+## 🚀 Why OpenFrame?
 
-Most modern creative tools increasingly depend on cloud services, subscriptions, accounts, and remote AI APIs.
-
-OpenFrame explores a different approach:
+Many creative workflows increasingly depend on cloud services, subscriptions, accounts, and remote AI APIs. OpenFrame explores a different path:
 
 - 🧠 **Local AI** — speech-to-text transcription powered by `whisper.cpp`
 - 🔒 **Privacy-first** — project media does not need to be uploaded to a server
 - 📴 **Offline capable** — editing, FFmpeg processing, export, and installed AI models can work locally
-- 💸 **Free to use** — no subscription or paid tier
-- 🌍 **Open source** — source code is available under the MIT License
-- 🖥️ **Native desktop application** — built with Tauri and Rust rather than running only in a browser
-- 🎬 **Real media processing** — FFmpeg/FFprobe power native analysis, compositing, audio processing, and export
-- 🎨 **Video + design workflows** — editing and visual-design tools live inside the same project format
+- 🖥️ **Native desktop application** — Tauri and Rust provide native filesystem and media capabilities
+- 🎬 **Real media processing** — FFmpeg/FFprobe power analysis, compositing, audio processing, and export
+- 🎨 **Unified creative workflow** — video editing and visual design live inside the same project environment
+- 🔍 **Inspectable software** — source is available for permitted use, study, modification, and redistribution under the project license
 
 ---
 
-# Local AI, Not Cloud AI
+## 📊 Feature overview
+
+The chart below counts the **explicit capability items documented in this README**. It is a documentation inventory, not a performance benchmark or a claim that one category is more important than another.
+
+```mermaid
+pie showData
+    title Documented capability inventory
+    "Timeline editing" : 18
+    "Audio mixing" : 11
+    "Voice-over" : 7
+    "Design tools" : 18
+    "Image adjustments" : 16
+    "Templates & reusable design" : 13
+    "Native media operations" : 24
+```
+
+### Creative workflow map
+
+```mermaid
+flowchart LR
+    A[Import media] --> B[Edit on multitrack timeline]
+    A --> C[Create in visual design studio]
+    B --> D[Audio mix & voice-over]
+    C --> B
+    B --> E[Local transcription]
+    D --> F[Native FFmpeg export]
+    E --> B
+    F --> G[Local output]
+
+    H[Autosave & recovery] -. protects .-> B
+    H -. protects .-> C
+```
+
+---
+
+## 🧠 Local AI, not cloud AI
 
 One of OpenFrame's core goals is to make useful AI features available **without requiring users to send their media to a remote API**.
 
-## Local Whisper transcription
+### Local Whisper transcription
 
-OpenFrame integrates with **whisper.cpp** for local speech-to-text transcription.
+OpenFrame integrates with **whisper.cpp** for local speech-to-text transcription. Users can install supported Whisper models and perform transcription directly on their own computer.
 
-Users can install supported Whisper models and perform transcription directly on their own computer.
+```mermaid
+flowchart LR
+    A[Choose model] --> B[Review model information]
+    B --> C[Explicit download]
+    C --> D[Temporary local file]
+    D --> E{Checksum valid?}
+    E -- Yes --> F[Install model]
+    E -- No --> G[Reject download]
+    F --> H[Extract audio locally]
+    H --> I[Run transcription locally]
+    I --> J[Return transcript to project]
+```
 
 The workflow is designed around explicit, inspectable local dependencies:
 
-1. The user chooses a supported Whisper model.
-2. OpenFrame displays information about the model before installation.
-3. The model is downloaded only after an explicit user action.
-4. The downloaded model is written to a temporary local file.
-5. OpenFrame verifies the model checksum.
-6. Only a successfully verified model is installed.
-7. Audio extraction and inference happen locally.
+1. Choose a supported Whisper model.
+2. Review information about the model before installation.
+3. Download the model only after an explicit user action.
+4. Write the download to a temporary local file.
+5. Verify the model checksum.
+6. Install only a successfully verified model.
+7. Extract audio and run inference locally.
 
 **Source media is not uploaded for transcription.**
 
@@ -57,38 +139,26 @@ OpenFrame currently supports a local model workflow around Whisper Tiny, Base, a
 
 ---
 
-# Offline-First Architecture
+## 📴 Offline-first architecture
 
-OpenFrame is designed so its main creative workflow can remain on the user's machine.
+OpenFrame is designed so the main creative workflow can remain on the user's machine.
 
-### Local operations include
+**Local operations include:**
 
-- Video and audio editing
-- Media probing
-- FFmpeg processing
-- Video export
-- Audio waveform generation
-- Proxy generation
-- Voice-over recording
-- Motion/media analysis
-- Local Whisper transcription
-- Project saving
-- Autosave and recovery
-- Image/design editing
+`Video editing` · `Audio editing` · `Media probing` · `FFmpeg processing` · `Video export` · `Waveform generation` · `Proxy generation` · `Voice-over recording` · `Motion analysis` · `Whisper transcription` · `Project saving` · `Autosave & recovery`
 
-There is no requirement to create an OpenFrame account to edit a project.
-
-Once any optional AI model/runtime dependencies have been installed, the core media and transcription workflows can operate locally.
+There is no requirement to create an OpenFrame account to edit a project. Once optional AI model/runtime dependencies have been installed, the core media and transcription workflows can operate locally.
 
 ---
 
-# Features
+# 🎬 Video editing
 
-## 🎬 Multitrack Video Editor
+## Multitrack timeline
 
-OpenFrame includes a layered editing timeline rather than a simple single-track editor.
+OpenFrame uses a layered editing timeline rather than a simple single-track editor.
 
-### Timeline capabilities
+<details open>
+<summary><strong>Timeline capabilities</strong></summary>
 
 - Multiple video tracks
 - Image overlay tracks
@@ -103,170 +173,82 @@ OpenFrame includes a layered editing timeline rather than a simple single-track 
 - Track locking
 - Track visibility
 - Track mute and solo
-- Reordering and renaming tracks
+- Track reordering and renaming
 - Overlapping clips
 - Picture-in-picture layouts
 - Opacity and blend modes
 - Rectangle and ellipse masks
 
+</details>
+
 Visual layers are composited in track order while multiple audio sources can be mixed together.
+
+## 🧩 Compound clips
+
+Multiple clips can be grouped into an editable nested sequence. Compound clips preserve linked clip groups and local timing, can be reopened and edited, preview as nested content, and are recursively flattened for native export.
+
+## 🎞️ Multiple sequences
+
+A single OpenFrame project can contain multiple independent sequences. Sequences can be **created, renamed, switched, duplicated, and deleted**.
+
+Each sequence maintains its own tracks, captions, markers, timing, dimensions, and editing state.
 
 ---
 
-## 🔊 Audio Editing & Mixing
+# 🔊 Audio
+
+## Editing & mixing
 
 OpenFrame uses real decoded audio data rather than placeholder waveforms.
 
-Features include:
-
-- Source-derived audio waveforms
-- Track gain
-- Stereo pan
-- Mute
-- Solo
-- Live peak meters
-- Clip fades
-- Multiple simultaneous audio sources
-- Beat detection
-- Timeline markers
-- Marker snapping
+| Capability | Support |
+|---|:---:|
+| Source-derived audio waveforms | ✅ |
+| Track gain and stereo pan | ✅ |
+| Mute and solo | ✅ |
+| Live peak meters | ✅ |
+| Clip fades | ✅ |
+| Multiple simultaneous audio sources | ✅ |
+| Beat detection | ✅ |
+| Timeline markers and snapping | ✅ |
 
 Beat detection analyzes a local audio energy envelope to identify transients and estimate tempo.
 
----
+## 🎙️ Local voice-over recording
 
-## 🎙️ Local Voice-Over Recording
-
-Voice-over recording is built directly into the editor.
-
-OpenFrame can:
-
-- Request microphone permission
-- Record locally
-- Display an active recording timer
-- Apply browser/WebView audio processing where available
-- Save the recording into local application data
-- Import it as a real project asset
-- Insert it onto a dedicated voice-over track at the playhead
+OpenFrame can request microphone permission, record locally, display an active recording timer, apply browser/WebView audio processing where available, save recordings into local application data, import them as project assets, and insert them onto a dedicated voice-over track at the playhead.
 
 **Recorded audio is not uploaded.**
 
 ---
 
-## 🧩 Compound Clips
+# 🎨 Visual design studio
 
-Multiple clips can be grouped into an editable nested sequence.
+OpenFrame includes a multi-page **SVG-based canvas** alongside the video editor.
 
-Compound clips:
+### Creation tools
 
-- Preserve linked clip groups
-- Maintain local timing
-- Can be reopened and edited
-- Preview as nested content
-- Are recursively flattened for native export
+`Text` · `Images` · `Rectangles` · `Ellipses` · `Stars` · `Arrows` · `Freehand paths` · `Image frames`
 
-This allows complex timeline sections to remain manageable without losing editability.
+### Layer & style controls
 
----
+`Layer ordering` · `Locking` · `Visibility` · `Duplication` · `Rotation` · `Opacity` · `Stroke` · `Solid/gradient fills` · `Blend modes` · `Cropping`
 
-## 🎞️ Multiple Sequences
+### Image adjustments
 
-A single OpenFrame project can contain multiple independent sequences.
+`Brightness` · `Contrast` · `Exposure` · `Saturation` · `Vibrance` · `Temperature` · `Tint` · `Highlights` · `Shadows` · `Sharpening` · `Blur` · `Grayscale` · `Sepia` · `Vignette` · `Pixelation` · `Glow`
 
-Sequences can be:
-
-- Created
-- Renamed
-- Switched
-- Duplicated
-- Deleted
-
-Each sequence maintains its own:
-
-- Tracks
-- Captions
-- Markers
-- Timing
-- Dimensions
-- Editing state
+Designs can be exported locally as **PNG, JPEG, or WebP**, and design assets can also be used inside the video-editing workflow.
 
 ---
 
-## 💾 Autosave & Crash Recovery
+## 🧰 Templates & reusable designs
 
-Unsaved edits can be stored as local recovery snapshots.
-
-When OpenFrame discovers recoverable work, the user can explicitly choose to:
-
-- **Restore** the project
-- **Discard** the recovery snapshot
-
-A successful manual save clears the corresponding recovery snapshot.
-
-Malformed or unreadable recovery data is rejected rather than blindly loaded.
-
----
-
-# 🎨 Visual Design Studio
-
-OpenFrame is not limited to video editing.
-
-Projects also include a visual-design workspace with a multi-page SVG-based canvas.
-
-### Design tools include
-
-- Text
-- Images
-- Rectangles
-- Ellipses
-- Stars
-- Arrows
-- Freehand paths
-- Image frames
-- Layer ordering
-- Locking
-- Visibility controls
-- Duplication
-- Rotation
-- Opacity
-- Stroke
-- Solid and gradient fills
-- Blend modes
-- Cropping
-
-Image controls include adjustments for:
-
-- Brightness
-- Contrast
-- Exposure
-- Saturation
-- Vibrance
-- Temperature
-- Tint
-- Highlights
-- Shadows
-- Sharpening
-- Blur
-- Grayscale
-- Sepia
-- Vignette
-- Pixelation
-- Glow
-
-Designs can be exported locally as **PNG, JPEG, or WebP**.
-
-Design assets can also be used inside the video-editing workflow.
-
----
-
-# Templates & Reusable Designs
-
-OpenFrame includes a local creation system with support for:
+OpenFrame's local creation system supports:
 
 - Social-media presets
 - YouTube-oriented designs
-- Square posts
-- Stories
+- Square posts and stories
 - Posters
 - Presentation layouts
 - Multiple pages/scenes
@@ -281,11 +263,23 @@ Community packs remain local and inspectable rather than depending on an opaque 
 
 ---
 
-# Native Media Engine
+# ⚙️ Native media engine
 
 OpenFrame uses **FFmpeg and FFprobe** through its Rust desktop backend for real media operations.
 
-The native media layer handles functionality including:
+```mermaid
+flowchart TD
+    P[Project timeline] --> R[Rust / Tauri media layer]
+    R --> Probe[FFprobe media probing]
+    R --> Decode[Audio decoding & waveform analysis]
+    R --> Proxy[Proxy generation]
+    R --> Motion[Motion analysis]
+    R --> Audio[Audio extraction & mixing]
+    R --> Graph[FFmpeg filter graph]
+    Graph --> Export[Native media export]
+```
+
+### Native media operations
 
 - Media probing
 - Timeline export
@@ -298,9 +292,7 @@ The native media layer handles functionality including:
 - Layer compositing
 - Audio mixing
 
-The exporter builds a native FFmpeg filter graph for the project timeline.
-
-It can apply operations including:
+### Export filter graph capabilities
 
 - Trimming
 - Speed changes
@@ -321,56 +313,13 @@ Unsupported hardware encoding can fall back to software H.264 encoding.
 
 ---
 
-# Non-Destructive Editing
+# 🛡️ Non-destructive editing, privacy & security
 
-OpenFrame is designed around non-destructive media workflows.
+### Non-destructive by design
 
-**Original source files are not modified.**
+**Original source files are not modified.** Generated data such as proxies and temporary transcription audio use separate files and paths. Projects store editing decisions rather than destructively rewriting the original media.
 
-Generated data such as proxies and temporary transcription audio use separate files and paths.
-
-Projects store editing decisions rather than destructively rewriting the original media.
-
----
-
-# Architecture
-
-OpenFrame combines a web-style interface with a native desktop core.
-
-```text
-┌──────────────────────────────────────────────┐
-│           React + TypeScript UI              │
-│                                              │
-│  Timeline • Design Studio • Model Center     │
-│  Captions • Audio Mixer • Project State      │
-└─────────────────────┬────────────────────────┘
-                      │
-                Typed Tauri Commands
-                      │
-┌─────────────────────▼────────────────────────┐
-│              Rust / Tauri Core               │
-│                                              │
-│  Validation • Persistence • Native I/O       │
-│  Media Processing • Local AI Workflows       │
-└───────────────┬─────────────────┬────────────┘
-                │                 │
-        ┌───────▼──────┐   ┌──────▼──────────┐
-        │ FFmpeg /     │   │   whisper.cpp   │
-        │ FFprobe      │   │   Local AI      │
-        └──────────────┘   └─────────────────┘
-```
-
-The separation keeps privileged filesystem and process operations in the native Rust layer while React/TypeScript handles the editing experience.
-
-Long-running native processing is kept away from the main Tauri UI thread.
-
----
-
-# Privacy & Security
-
-OpenFrame is built around explicit local operations.
-
-Some relevant design decisions include:
+### Security-oriented design decisions
 
 - Project media does not need to be uploaded to OpenFrame servers
 - Whisper inference can execute locally
@@ -381,36 +330,57 @@ Some relevant design decisions include:
 - Native child processes are invoked using argument arrays rather than shell command strings
 - The initial plugin SDK is declarative rather than allowing arbitrary executable plugin code
 
-OpenFrame is still under active development, and security-sensitive functionality should continue to be reviewed as the project evolves.
+> OpenFrame is under active development. Security-sensitive functionality should continue to be reviewed as the project evolves.
 
 ---
 
-# Technology Stack
+# 🏗️ Architecture
 
-### Frontend
+OpenFrame combines a web-style interface with a native desktop core.
 
-- **React 19**
-- **TypeScript**
-- **Vite**
-- **Vitest**
-- Testing Library
+```mermaid
+flowchart TB
+    subgraph UI[React + TypeScript UI]
+        Timeline[Timeline]
+        Design[Design Studio]
+        Models[Model Center]
+        Captions[Captions]
+        Mixer[Audio Mixer]
+        State[Project State]
+    end
 
-### Desktop / Native
+    UI -->|Typed Tauri commands| Core
 
-- **Rust**
-- **Tauri 2**
-- **FFmpeg**
-- **FFprobe**
+    subgraph Core[Rust / Tauri Core]
+        Validation[Validation]
+        Persistence[Persistence]
+        IO[Native I/O]
+        Media[Media Processing]
+        AI[Local AI Workflows]
+    end
 
-### AI
+    Core --> FF[FFmpeg / FFprobe]
+    Core --> Whisper[whisper.cpp]
+```
 
-- **whisper.cpp**
-- Local Whisper speech-to-text models
-- Local model management and checksum verification
+This separation keeps privileged filesystem and process operations in the native Rust layer while React/TypeScript handles the editing experience. Long-running native processing is kept away from the main Tauri UI thread.
 
 ---
 
-# Running OpenFrame Locally
+# 🧱 Technology stack
+
+| Layer | Technology |
+|---|---|
+| **Frontend** | React 19, TypeScript, Vite |
+| **Testing** | Vitest, Testing Library |
+| **Desktop / native** | Rust, Tauri 2 |
+| **Media** | FFmpeg, FFprobe |
+| **Local AI** | whisper.cpp + local Whisper speech-to-text models |
+| **Model safety** | Local model management + checksum verification |
+
+---
+
+# 💻 Running OpenFrame locally
 
 ## Requirements
 
@@ -429,10 +399,11 @@ Development requires:
 
 ```bash
 git lfs install
-Then Clone the repo 
+git clone <repository-url>
+cd openframe
 ```
 
-Replace the repository URL above with the actual OpenFrame repository URL.
+Replace `<repository-url>` with the actual OpenFrame repository URL.
 
 ## Install frontend dependencies
 
@@ -452,53 +423,41 @@ npm run tauri:dev
 npm run dev
 ```
 
-Browser mode is useful for frontend development, but native filesystem, FFmpeg, and other desktop functionality require the Tauri application.
+> Browser mode is useful for frontend development, but native filesystem, FFmpeg, and other desktop functionality require the Tauri application.
 
 ---
 
-# Tests & Verification
-
-Run the frontend test suite:
+# 🧪 Tests & verification
 
 ```bash
+# Frontend tests
 npm test
-```
 
-Build and type-check the frontend:
-
-```bash
+# Build and type-check the frontend
 npm run build:web
-```
 
-Run the Rust tests:
-
-```bash
+# Rust tests
 cargo test --manifest-path src-tauri/Cargo.toml
-```
 
-Run Clippy with warnings treated as errors:
-
-```bash
+# Clippy with warnings treated as errors
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 ```
 
 ---
 
-# Building the Windows Application
+# 📦 Building the Windows application
 
 ```bash
 npm run tauri:build
 ```
 
-Tauri creates the Windows bundle from the production frontend and native Rust application.
+Tauri creates the Windows bundle from the production frontend and native Rust application. FFmpeg and FFprobe are bundled as application resources for native media processing.
 
-FFmpeg and FFprobe are bundled as application resources for native media processing.
-
-> Current development installers may be unsigned and can therefore trigger Windows reputation/security warnings.
+> ⚠️ Current development installers may be unsigned and can therefore trigger Windows reputation/security warnings.
 
 ---
 
-# Project Structure
+# 🗂️ Project structure
 
 ```text
 openframe/
@@ -525,80 +484,88 @@ Generated dependencies, build output, installers, caches, and temporary test art
 
 ---
 
-# Current Status
+# 📍 Current status
 
-**Version 0.12.0**
+### Version **0.12.0**
 
-OpenFrame is an actively developed project.
-
-Current functionality includes substantial working editing, design, native media-processing, local transcription, sequence, compound-clip, audio, voice-over, autosave, and recovery workflows.
+OpenFrame is actively developed. Current functionality includes substantial working editing, design, native media-processing, local transcription, sequence, compound-clip, audio, voice-over, autosave, and recovery workflows.
 
 It is **not intended to claim complete feature parity with established commercial editors**.
 
-Areas that remain candidates for future development include:
+### Candidate future work
 
-- Background-job management with progress/cancellation
-- More advanced caching
-- GPU-backed preview compositing
-- More advanced segmentation/background tools
-- Expanded plugin sandboxing
-- Production application signing/update infrastructure
-- Additional professional editing workflows
+```mermaid
+flowchart LR
+    Now[OpenFrame 0.12.0] --> Jobs[Background jobs<br/>progress + cancellation]
+    Now --> Cache[Advanced caching]
+    Now --> GPU[GPU-backed preview compositing]
+    Now --> Segment[Advanced segmentation<br/>& background tools]
+    Now --> Plugins[Expanded plugin sandboxing]
+    Now --> Release[Production signing<br/>& update infrastructure]
+    Now --> Pro[Additional professional<br/>editing workflows]
+```
 
 ---
 
-# Philosophy
-
-OpenFrame is built around a simple idea:
+# 💡 Philosophy
 
 > **Creative software — including AI-powered creative software — should be able to run on your computer, respect your files, and remain accessible without forcing you into a subscription or cloud workflow.**
 
-OpenFrame aims to make powerful media and AI workflows:
-
-**local, transparent, inspectable, free, and open.**
+OpenFrame aims to keep powerful media and AI workflows **local, transparent, inspectable, and accessible for permitted community and non-commercial use**.
 
 ---
 
-# Open Source & Free
+# 📜 License
 
-OpenFrame's source code is released under the **MIT License**.
+OpenFrame is **source-available** under the **Community Non-Commercial License v1.0**.
 
-That means the source can be used, studied, modified, and redistributed according to the terms of the license.
+### ✅ Permitted under the license
 
-There is:
+Subject to the license terms, OpenFrame may be used, studied, modified, forked, and redistributed for **personal, educational, academic, research, evaluation, hobby, and other non-commercial uses**.
 
-- **No subscription**
-- **No paid tier required**
-- **No account requirement**
-- **No advertising**
-- **No proprietary project lock-in intended**
+### 🚫 Commercial use requires permission
 
-Third-party components such as FFmpeg, models, runtimes, codecs, templates, plugins, and community packs retain their respective licenses.
+Commercial use is **not permitted** unless you have prior written authorization or a separate commercial license from **Cyanex**. This includes uses such as paid products or services, SaaS/hosted offerings, paid customer services, and qualifying internal for-profit business use.
 
-See:
+For the complete terms, see [`LICENSE`](LICENSE).
 
-- [`LICENSE`](LICENSE)
-- [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md)
+Third-party components — including FFmpeg, models, runtimes, codecs, templates, plugins, fonts, media, and community packs — remain subject to their respective licenses and terms.
+
+See also [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md).
+
+### Commercial licensing
+
+For commercial deployment, enterprise licensing, SaaS use, paid services, special permissions, or other licensing inquiries:
+
+- **Copyright holder:** Cyanex
+- **Email:** `maliksaad277@email.com`
+- **GitHub:** [Cyanex1702](https://github.com/Cyanex1702)
 
 ---
 
-# Contributing
+# 🤝 Contributing
 
 Contributions, bug reports, ideas, documentation improvements, and experimentation are welcome.
-
-If you would like to contribute:
 
 1. Fork the repository.
 2. Create a feature branch.
 3. Make and test your changes.
 4. Submit a pull request describing what changed and why.
 
+By intentionally submitting a contribution for inclusion in OpenFrame, contributors should review the **Contributions** section of the Community Non-Commercial License v1.0, including the rights granted to Cyanex for submitted contributions.
+
 See [`CONTRIBUTING.md`](CONTRIBUTING.md) for additional information.
 
 ---
 
-# Built With
+<div align="center">
+
+## Built with
 
 **React · TypeScript · Rust · Tauri · FFmpeg · whisper.cpp**
 
-### Local AI. Local media. Open source.
+### Local AI. Local media. Your machine.
+
+<sub>OpenFrame is source-available under the Community Non-Commercial License v1.0. Commercial use requires separate authorization.</sub>
+
+</div>
