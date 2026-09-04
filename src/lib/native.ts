@@ -13,7 +13,25 @@ interface ProbeResult {
   hasAudio?: boolean;
 }
 
-export interface AudioAnalysis { peaks: number[]; beatsUs: number[]; bpm?: number; }
+export interface AudioAnalysis {
+  peaks: number[];
+  beatsUs: number[];
+  bpm?: number;
+  cacheKey?: string;
+  sourceFingerprint?: string;
+  processorVersion?: string;
+}
+export interface SilenceRange { startUs: number; endUs: number; peakDb: number; }
+export interface SilenceAnalysis {
+  ranges: SilenceRange[];
+  thresholdDb: number;
+  minDurationMs: number;
+  durationUs: number;
+  cacheKey: string;
+  sourceFingerprint: string;
+  processorVersion: string;
+}
+export interface AnalysisCacheStatus { entries: number; sizeBytes: number; directory: string; }
 
 export function assetPreviewUrl(asset: MediaAsset): string {
   if (asset.proxyEnabled && asset.proxyPath && isTauri()) return convertFileSrc(asset.proxyPath);
@@ -110,6 +128,9 @@ export async function exportProject(project: OpenFrameProject): Promise<string |
 export interface MediaCapabilities { filters: string[]; hardwareEncoders: string[]; semanticBackgroundModelInstalled: boolean; transcriptionModelInstalled: boolean; }
 export interface MotionPoint { timeUs: number; x: number; y: number; confidence: number; }
 export async function analyzeAudio(path: string, buckets = 128): Promise<AudioAnalysis> { if (!isTauri()) return { peaks: [], beatsUs: [] }; return invoke("analyze_audio", { path, buckets }); }
+export async function detectSilences(path: string, thresholdDb = -40, minDurationMs = 500): Promise<SilenceAnalysis> { if (!isTauri()) return { ranges: [], thresholdDb, minDurationMs, durationUs: 0, cacheKey: "", sourceFingerprint: "", processorVersion: "browser-unavailable" }; return invoke("detect_silences", { path, thresholdDb, minDurationMs }); }
+export async function getAnalysisCacheStatus(): Promise<AnalysisCacheStatus> { if (!isTauri()) return { entries: 0, sizeBytes: 0, directory: "Browser preview" }; return invoke("analysis_cache_status"); }
+export async function clearAnalysisCache(): Promise<AnalysisCacheStatus> { if (!isTauri()) return { entries: 0, sizeBytes: 0, directory: "Browser preview" }; return invoke("clear_analysis_cache"); }
 
 export async function saveVoiceRecording(blob: Blob): Promise<MediaAsset> {
   const extension = blob.type.includes("ogg") ? "ogg" : blob.type.includes("wav") ? "wav" : blob.type.includes("mp4") || blob.type.includes("m4a") ? "m4a" : "webm";
@@ -141,7 +162,8 @@ export async function discardRecovery(projectId: string): Promise<void> {
   localStorage.removeItem(`openframe.recovery.${projectId}`);
 }
 export async function detectMediaCapabilities(): Promise<MediaCapabilities> { if (!isTauri()) return { filters: [], hardwareEncoders: [], semanticBackgroundModelInstalled: false, transcriptionModelInstalled: false }; return invoke("detect_media_capabilities"); }
-export async function generateProxy(path: string): Promise<string> { if (!isTauri()) throw new Error("Proxy generation requires the desktop app."); return invoke("generate_proxy", { path }); }
+export interface ProxyResult { path: string; sourceFingerprint: string; resolution: 540 | 720 | 960; quality: "small" | "balanced" | "high"; }
+export async function generateProxy(path: string, resolution: 540 | 720 | 960 = 960, quality: "small" | "balanced" | "high" = "balanced"): Promise<ProxyResult> { if (!isTauri()) throw new Error("Proxy generation requires the desktop app."); return invoke("generate_proxy", { path, resolution, quality }); }
 export async function analyzeMotion(path: string): Promise<MotionPoint[]> { if (!isTauri()) throw new Error("Motion analysis requires the desktop app."); return invoke("analyze_motion", { path }); }
 export async function pickLutFile(): Promise<string | undefined> { if (!isTauri()) return undefined; return await open({ multiple: false, directory: false, filters: [{ name: "3D LUT", extensions: ["cube", "3dl"] }] }) ?? undefined; }
 export async function pickTranscriptionModel(): Promise<string | undefined> { if (!isTauri()) return undefined; return await open({ multiple: false, directory: false, filters: [{ name: "Whisper model", extensions: ["bin", "gguf"] }] }) ?? undefined; }

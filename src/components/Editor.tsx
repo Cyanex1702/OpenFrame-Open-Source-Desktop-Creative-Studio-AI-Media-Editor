@@ -7,7 +7,7 @@ import {
 } from "lucide-react";
 import { isTauri } from "@tauri-apps/api/core";
 import { useEditor } from "../store/editor-store";
-import { analyzeAudio, assetPreviewUrl, browserFilesToAssets, exportProject, exportProjectWithPlugin, pickAndProbeMedia, saveProject, saveVoiceRecording, writeAppLog } from "../lib/native";
+import { analyzeAudio, assetPreviewUrl, browserFilesToAssets, exportProject, exportProjectWithPlugin, generateProxy, pickAndProbeMedia, saveProject, saveVoiceRecording, writeAppLog } from "../lib/native";
 import { pluginSnapshot, subscribePlugins } from "../lib/plugins";
 import { activeDesignPage, createDesignObject, normalizeDesign, updateDesignPage } from "../lib/design";
 import { activeAudibleItemsAt, activeItemAt, activeVisualItemsAt, addAssetToTimeline, addSequence, addTrack, createCompoundClip, deleteItems, duplicateActiveSequence, duplicateItems, durationOf, evaluateTimelineItem, formatTime, id, keyframeAt, linkItems, moveItem, moveItems, moveTrack, removeActiveSequence, removeTrack, renameActiveSequence, rippleDeleteItems, rollEdit, SECOND, slideItem, slipItem, sourceTimeAt, speedAt, splitItem, switchSequence, touch, trackAcceptsAsset, trimItem, unlinkItems } from "../lib/project";
@@ -17,6 +17,8 @@ import { Logo } from "./Logo";
 import { AdvancedToolPanel } from "./AdvancedToolPanel";
 import { ModelCenter } from "./ModelCenter";
 import { EcosystemCenter } from "./EcosystemCenter";
+import { CommandPalette } from "./CommandPalette";
+import { runBackgroundTask } from "../lib/jobs";
 
 const PIXELS_PER_SECOND = 72;
 const DEFAULT_DURATION = 20 * SECOND;
@@ -43,6 +45,7 @@ export function Editor({ onHome }: { onHome: () => void }) {
   const [openMenu, setOpenMenu] = useState<"file" | "edit" | "view">();
   const [modelsOpen, setModelsOpen] = useState(false);
   const [ecosystemOpen, setEcosystemOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [, refreshPlugins] = useState(0);
   useEffect(() => subscribePlugins(() => refreshPlugins((value) => value + 1)), []);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -50,6 +53,7 @@ export function Editor({ onHome }: { onHome: () => void }) {
   const timelineRef = useRef<HTMLDivElement>(null);
   const trackLabelsRef = useRef<HTMLDivElement>(null);
   const analysisRequested = useRef(new Set<string>());
+  const proxyRequested = useRef(new Set<string>());
   const recorderRef = useRef<MediaRecorder | undefined>(undefined);
   const recordingStreamRef = useRef<MediaStream | undefined>(undefined);
   const recordingChunksRef = useRef<Blob[]>([]);
@@ -62,9 +66,21 @@ export function Editor({ onHome }: { onHome: () => void }) {
     if (!project || !isTauri()) return;
     for (const asset of project.assets.filter((value)=>value.kind!=="image")) {
       if (analysisRequested.current.has(asset.id)) continue; analysisRequested.current.add(asset.id);
-      void analyzeAudio(asset.path,160).then((analysis)=>setAudioAnalyses((current)=>({...current,[asset.id]:analysis}))).catch(()=>analysisRequested.current.delete(asset.id));
+      void runBackgroundTask({ kind: "analysis", label: "Analyze audio · " + asset.name, detail: "Waveform and beat map", dedupeKey: "audio:" + asset.id + ":160", run: async ({ signal }) => { const result = await analyzeAudio(asset.path, 160); if (signal.aborted) throw new DOMException("Task cancelled", "AbortError"); return result; } }).then((analysis)=>setAudioAnalyses((current)=>({...current,[asset.id]:analysis}))).catch(()=>analysisRequested.current.delete(asset.id));
     }
   }, [project?.assets]);
+  useEffect(() => {
+    if (!project || !isTauri() || project.settings.proxyMode !== "automatic") return;
+    for (const asset of project.assets.filter((value) => value.kind === "video")) {
+      const requestKey = asset.id + ":" + project.settings.proxyResolution + ":" + project.settings.proxyQuality;
+      if (proxyRequested.current.has(requestKey)) continue;
+      proxyRequested.current.add(requestKey);
+      void runBackgroundTask({ kind: "proxy", label: "Auto proxy · " + asset.name, detail: String(project.settings.proxyResolution) + "px · source-aware cache", dedupeKey: "proxy:" + requestKey,
+        run: async ({ signal }) => { const result = await generateProxy(asset.path, project.settings.proxyResolution, project.settings.proxyQuality); if (signal.aborted) throw new DOMException("Task cancelled", "AbortError"); return result; } })
+        .then((proxy) => { const current = projectRef.current; if (!current) return; commit(touch({ ...current, assets: current.assets.map((value) => value.id === asset.id ? { ...value, proxyPath: proxy.path, proxyEnabled: true, proxyStatus: "ready", proxyResolution: proxy.resolution, proxyQuality: proxy.quality, proxySourceFingerprint: proxy.sourceFingerprint } : value) })); })
+        .catch(() => proxyRequested.current.delete(requestKey));
+    }
+  }, [project?.assets, project?.settings.proxyMode, project?.settings.proxyResolution, project?.settings.proxyQuality, commit]);
   const selectedItem = useMemo(() => project?.sequence.tracks.flatMap((track) => track.items).find((item) => item.id === selectedItemId), [project, selectedItemId]);
 
   const selectedLibraryAsset = project?.assets.find((asset) => asset.id === selectedAssetId);
@@ -87,6 +103,7 @@ export function Editor({ onHome }: { onHome: () => void }) {
 
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") { event.preventDefault(); setPaletteOpen((value) => !value); return; }
       if ((event.target as HTMLElement).matches("input, textarea")) return;
       if (event.code === "Space") { event.preventDefault(); setPlaying((value) => !value); }
       if (event.key === "Delete" && selectedItemId && project) { commitProject(deleteItems(project, selectedItemIds.length ? selectedItemIds : [selectedItemId])); setSelectedItemId(undefined); setSelectedItemIds([]); }
@@ -315,10 +332,11 @@ export function Editor({ onHome }: { onHome: () => void }) {
         <button className={activeTool === "media" ? "active" : ""} onClick={() => { setActiveTool("media"); setMediaFilter("all"); setStatus("Showing all project media"); }}><FolderOpen size={20} /><span>Media</span></button>
         <button className={activeTool === "audio" ? "active" : ""} onClick={() => { setActiveTool("audio"); setMediaFilter("audio"); setStatus("Showing imported audio"); }}><Music2 size={20} /><span>Audio</span></button>
         <button className={activeTool === "captions" ? "active" : ""} onClick={() => { setActiveTool("captions"); setStatus("Caption editor opened"); }}><Text size={20} /><span>Captions</span></button>
+        <button className={activeTool === "transcript" ? "active" : ""} onClick={() => { setActiveTool("transcript"); setStatus("Transcript editor opened"); }}><AudioLines size={20} /><span>Transcript</span></button>
         <button className={activeTool === "cutout" ? "active" : ""} onClick={() => { setActiveTool("cutout"); setStatus("Background removal controls opened"); }}><WandSparkles size={20} /><span>Cutout</span></button>
         <button className={activeTool === "advanced" ? "active" : ""} onClick={() => { setActiveTool("advanced"); setStatus("Advanced video controls opened"); }}><Scissors size={20} /><span>Advanced</span></button><span className="rail-spacer" /><button onClick={() => setModelsOpen(true)} title="Install optional local models and dependencies"><Settings2 size={20} /><span>Models</span></button><button onClick={() => setEcosystemOpen(true)} title="Plugins, themes, diagnostics, and About"><Sparkles size={20} /><span>Extend</span></button>
       </nav>
-      <aside className="media-panel">{["captions", "cutout", "advanced"].includes(activeTool) ? <AdvancedToolPanel tool={activeTool} project={project} item={selectedItem} playheadUs={playheadUs} onProject={commitProject} onItem={updateTimelineItem} onStatus={setStatus} /> : <>
+      <aside className="media-panel">{["captions", "transcript", "cutout", "advanced"].includes(activeTool) ? <AdvancedToolPanel tool={activeTool} project={project} item={selectedItem} playheadUs={playheadUs} onProject={commitProject} onItem={updateTimelineItem} onSeek={setPlayheadUs} onStatus={setStatus} /> : <>
         <div className="panel-heading"><div><span className="eyebrow">PROJECT ASSETS</span><h2>Media</h2></div><button className="icon-button" onClick={() => isTauri() ? void importDesktop() : fileInput.current?.click()} title="Import media"><Plus size={18} /></button></div>
         <button className="import-drop" onClick={() => isTauri() ? void importDesktop() : fileInput.current?.click()} onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); void importBrowser(Array.from(event.dataTransfer.files)); }}><span><Upload size={18} /></span><strong>Import media</strong><small>or drop files here</small></button>
         <input ref={fileInput} hidden type="file" multiple accept="video/*,audio/*,image/*" onChange={(event) => void importBrowser(Array.from(event.target.files ?? []))} />
@@ -336,7 +354,7 @@ export function Editor({ onHome }: { onHome: () => void }) {
         <div className="viewer-stage"><div className="canvas-frame" style={{ aspectRatio: `${project.sequence.width}/${project.sequence.height}` }}>
           {visualItems.length ? visualItems.map((item) => { const asset = project.assets.find((candidate) => candidate.id === item.assetId); return asset ? <PreviewObject key={item.id} asset={asset} item={item} playheadUs={playheadUs} playing={playing} frameWidth={project.sequence.width} frameHeight={project.sequence.height} selected={selectedItem?.id === item.id} onCommit={updateTimelineItem} /> : null; }) : previewAsset && previewItem ? <Preview asset={previewAsset} item={previewItem} ref={previewRef} /> : <div className="viewer-empty"><div className="empty-frame-icon"><Film size={28} /></div><strong>{sequenceDuration ? "No visual at the playhead" : "Your story starts on the timeline"}</strong><small>{sequenceDuration ? "Move the playhead onto a visible video or image layer." : "Import media and place it on one of the layered tracks below."}</small></div>}
           <AudioMixerPreview items={audibleItems} assets={project.assets} tracks={project.sequence.tracks} playheadUs={playheadUs} playing={playing} />
-          {activeCaption && <CaptionOverlay caption={activeCaption} />}
+          {activeCaption && <CaptionOverlay caption={activeCaption} playheadUs={playheadUs} />}
         </div></div>
         <div className="transport"><div className="transport-left"><button className={`icon-button record-button ${recording?"recording":""}`} aria-pressed={recording} onClick={()=>void toggleVoiceRecording()} title={recording?"Stop voice-over recording":"Record microphone voice-over at playhead"}><Mic2 size={16} /></button>{recording&&<span className="recording-time"><i/>{formatTime(recordingElapsedUs)}</span>}</div><div className="transport-center"><button className="icon-button" onClick={() => { setPlaying(false); setPlayheadUs(0); }} title="Go to start"><SkipBack size={16} /></button><button className="icon-button" onClick={() => stepFrames(-1)} title="Previous frame"><ChevronLeft size={17} /></button><button className="play-button" onClick={() => setPlaying(!playing)} title={playing ? "Pause" : "Play"}>{playing ? <Pause size={17} fill="currentColor" /> : <Play size={17} fill="currentColor" />}</button><button className="icon-button" onClick={() => stepFrames(1)} title="Next frame"><ChevronRight size={17} /></button><button className="icon-button" onClick={() => { setPlaying(false); setPlayheadUs(durationOf(project)); }} title="Go to end"><SkipForward size={16} /></button></div><code>{formatTime(playheadUs, Math.round(fps))}</code></div>
       </section>
@@ -362,6 +380,7 @@ export function Editor({ onHome }: { onHome: () => void }) {
         </div>
       </section>
     </div>{modelsOpen && <ModelCenter project={project} onProject={commitProject} onClose={() => setModelsOpen(false)} />}{ecosystemOpen&&<EcosystemCenter onClose={()=>setEcosystemOpen(false)}/>}
+    {paletteOpen && <CommandPalette project={project} selectedItemIds={selectedItemIds.length ? selectedItemIds : selectedItemId ? [selectedItemId] : []} playheadUs={playheadUs} onProject={commitProject} onSelectItem={(itemId) => { const found = project.sequence.tracks.flatMap((track) => track.items).find((item) => item.id === itemId); if (found) selectTimelineItem(found); }} onSeek={setPlayheadUs} onPanel={setActiveTool} onStatus={setStatus} onClose={() => setPaletteOpen(false)} />}
   </div>;
 }
 
@@ -457,9 +476,12 @@ function TimelineClip({item,asset,analysis,tool,zoom,selected,onSelect,onMove,on
   return <div data-item-id={item.id} className={`timeline-clip ${item.kind} tool-${tool} ${selected?"selected":""}`} style={{left:(Math.max(0,item.startUs+(tool==="select"?dragDeltaUs:0))/SECOND)*PIXELS_PER_SECOND*zoom,width:Math.max(24,(item.durationUs/SECOND)*PIXELS_PER_SECOND*zoom)}} onDoubleClick={(event)=>{if(item.compoundSequenceId){event.stopPropagation();onOpenCompound(item.compoundSequenceId)}}} onPointerDown={beginDrag} onPointerMove={moveDrag} onPointerUp={endDrag} onPointerCancel={()=>{dragStart.current=null;setDragDeltaUs(0)}}><button className="trim-handle left" onPointerDown={(event)=>beginTrim(event,"start")} aria-label="Trim start"/><div className="clip-content"><span>{item.kind==="audio"?<Music2 size={13}/>:item.kind==="image"?<ImageIcon size={13}/>:<Film size={13}/>} {item.name}{item.compoundSequenceId&&<b className="clip-badge compound">compound</b>}{item.linkedItemIds.length>0&&<b className="clip-badge linked">link</b>}{item.keyframes.length>0&&<b className="clip-badge">◆{item.keyframes.length}</b>}{item.effects.length>0&&<b className="clip-badge">fx</b>}{item.reversed&&<b className="clip-badge">rev</b>}</span>{analysis?.peaks.length&&asset?<Waveform analysis={analysis} item={item} asset={asset}/>:null}{asset?.missing&&<small>Offline</small>}</div><button className="trim-handle right" onPointerDown={(event)=>beginTrim(event,"end")} aria-label="Trim end"/></div>;
 }
 function Waveform({analysis,item,asset}:{analysis:AudioAnalysis;item:TimelineItem;asset:MediaAsset}){const count=64,start=clamp(item.sourceInUs/Math.max(1,asset.durationUs),0,1),end=clamp(item.sourceOutUs/Math.max(1,asset.durationUs),start,1),values=Array.from({length:count},(_,index)=>{const progress=index/(count-1),sourceProgress=item.reversed?end-(end-start)*progress:start+(end-start)*progress,at=Math.min(analysis.peaks.length-1,Math.floor(sourceProgress*analysis.peaks.length));return analysis.peaks[at]??0});return <svg className="real-waveform" viewBox="0 0 128 24" preserveAspectRatio="none" aria-label="Real audio waveform">{values.map((value,index)=><rect key={index} x={index*2} y={12-value*11} width="1.2" height={Math.max(1,value*22)} rx=".5"/>)}</svg>}
-function CaptionOverlay({ caption }: { caption: OpenFrameProject["sequence"]["captions"][number] }) {
-  const style: React.CSSProperties = { left: caption.style.alignment === "left" ? "8%" : caption.style.alignment === "right" ? "auto" : "50%", right: caption.style.alignment === "right" ? "8%" : "auto", top: `${caption.style.positionY * 100}%`, transform: caption.style.alignment === "center" ? "translate(-50%,-50%)" : "translateY(-50%)", color: caption.style.color, fontFamily: caption.style.fontFamily, fontSize: `${Math.max(12, caption.style.fontSize / 3)}px`, fontWeight: caption.style.fontWeight, textAlign: caption.style.alignment, background: hexAlpha(caption.style.backgroundColor, caption.style.backgroundOpacity), WebkitTextStroke: `${caption.style.strokeWidth / 2}px ${caption.style.strokeColor}`, textShadow: caption.style.shadow ? "0 2px 5px #000" : "none" };
-  return <div className="caption-overlay" style={style}>{caption.text}</div>;
+function CaptionOverlay({ caption, playheadUs }: { caption: OpenFrameProject["sequence"]["captions"][number]; playheadUs: number }) {
+  const margin = (caption.style.safeMargin ?? .08) * 100 + "%";
+  const style: React.CSSProperties = { left: caption.style.alignment === "left" ? margin : caption.style.alignment === "right" ? "auto" : "50%", right: caption.style.alignment === "right" ? margin : "auto", top: String(caption.style.positionY * 100) + "%", transform: caption.style.alignment === "center" ? "translate(-50%,-50%)" : "translateY(-50%)", color: caption.style.color, fontFamily: caption.style.fontFamily, fontSize: String(Math.max(12, caption.style.fontSize / 3)) + "px", fontWeight: caption.style.fontWeight, textAlign: caption.style.alignment, background: hexAlpha(caption.style.backgroundColor, caption.style.backgroundOpacity), WebkitTextStroke: String(caption.style.strokeWidth / 2) + "px " + caption.style.strokeColor, textShadow: caption.style.shadow ? "0 2px 5px #000" : "none" };
+  const activeWord = caption.words.find((word) => playheadUs >= word.startUs && playheadUs < word.endUs);
+  const words = caption.style.displayMode === "word" && activeWord ? [activeWord] : caption.words.length ? caption.words : [{ text: caption.text, startUs: caption.startUs, endUs: caption.endUs }];
+  return <div key={activeWord?.startUs ?? caption.startUs} className={"caption-overlay caption-" + caption.style.animation + " caption-" + caption.style.preset} style={{ ...style, animationDuration: String(caption.style.animationDurationUs / 1000) + "ms" }}>{words.map((word, index) => <span key={String(word.startUs) + index} className={word === activeWord ? "active-word" : ""} style={word === activeWord && caption.style.displayMode !== "line" ? { color: caption.style.wordHighlightColor } : undefined}>{word.text}{index < words.length - 1 ? " " : ""}</span>)}</div>;
 }
 function trackingOffset(item: TimelineItem, positionUs: number) { if (!item.motionTracking.analyzed || item.motionTracking.points.length < 2) return { x: 0, y: 0 }; const local = positionUs - item.startUs; const first = item.motionTracking.points[0]; const point = item.motionTracking.points.reduce((best, candidate) => Math.abs(candidate.timeUs - local) < Math.abs(best.timeUs - local) ? candidate : best); return { x: point.x - first.x, y: point.y - first.y }; }
 function hexAlpha(color: string, opacity: number) { const alpha = Math.round(clamp(opacity, 0, 1) * 255).toString(16).padStart(2, "0"); return `${color}${alpha}`; }

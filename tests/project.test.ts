@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { activeAudibleItemsAt, activeItemAt, activeVisualItemsAt, addAssetToTimeline, addSequence, createCompoundClip, createProject, deleteItem, deleteItems, duplicateActiveSequence, duplicateItems, durationOf, evaluateTimelineItem, flattenCompoundProject, linkItems, moveItem, moveItems, normalizeProject, removeActiveSequence, presets, rippleDeleteItems, rollEdit, SECOND, slideItem, slipItem, sourceDistanceAt, sourceTimeAt, speedAt, splitItem, switchSequence, trimItem, unlinkItems } from "../src/lib/project";
+import { activeAudibleItemsAt, activeItemAt, activeVisualItemsAt, addAssetToTimeline, addSequence, createCompoundClip, createProject, deleteItem, deleteItems, duplicateActiveSequence, duplicateItems, durationOf, evaluateTimelineItem, flattenCompoundProject, linkItems, moveItem, moveItems, normalizeProject, removeActiveSequence, presets, rippleDeleteItems, removeTimelineRanges, rollEdit, SECOND, slideItem, slipItem, sourceDistanceAt, sourceTimeAt, speedAt, splitItem, switchSequence, trimItem, unlinkItems } from "../src/lib/project";
 import type { OpenFrameProject, TimelineItem } from "../src/types/project";
 
 function projectWithClip() {
@@ -53,7 +53,7 @@ function projectWithClip() {
 describe("timeline operations", () => {
   it("creates an explicit project timebase", () => {
     const project = createProject("Frame accurate", presets[0]);
-    expect(project.schemaVersion).toBe(1);
+    expect(project.schemaVersion).toBe(2);
     expect(project.sequence.frameRate).toEqual({ numerator: 30, denominator: 1 });
     expect(project.sequence.tracks.map((track) => track.kind)).toEqual(["graphic", "video", "video", "audio", "audio"]);
   });
@@ -157,6 +157,7 @@ describe("timeline operations", () => {
   });
   it("applies additive Creator Tools defaults to legacy projects", () => {
     const legacy = JSON.parse(JSON.stringify(projectWithClip()));
+    legacy.schemaVersion = 1;
     const legacyItem = legacy.sequence.tracks.find((track: { name: string }) => track.name === "Main video")!.items[0] as Record<string, unknown>;
     for (const key of ["positionX", "positionY", "scale", "rotation", "brightness", "contrast", "saturation", "fadeInUs", "fadeOutUs", "playbackRate", "reversed", "blendMode", "mask", "keyframes", "effects", "transitionIn", "transitionOut", "speedPoints", "chromaKey", "autoBackground", "advancedColor", "lutIntensity", "stabilization", "motionTracking"]) delete legacyItem[key];
     const item = normalizeProject(legacy).sequence.tracks.find((track) => track.name === "Main video")!.items[0];
@@ -299,5 +300,31 @@ describe("multiple sequences and compound clips", () => {
     const inside = switchSequence(result.project, result.sequenceId!);
     expect(inside.sequence.compound).toBe(true);
     expect(inside.sequence.tracks.flatMap((track) => track.items)).toHaveLength(2);
+  });
+});
+describe("intelligent timeline range edits", () => {
+  it("removes a reviewed middle range non-destructively and closes the gap", () => {
+    const project = projectWithClip();
+    const result = removeTimelineRanges(project, "clip-1", [{ startUs: 3 * SECOND, endUs: 4 * SECOND }], { ripple: true, crossfadeUs: 40_000 });
+    const items = result.sequence.tracks.find((track) => track.name === "Main video")!.items;
+    expect(items).toHaveLength(2);
+    expect(items.map((item) => [item.startUs, item.durationUs, item.sourceInUs, item.sourceOutUs])).toEqual([
+      [SECOND, 2 * SECOND, 2 * SECOND, 4 * SECOND],
+      [3 * SECOND, 5 * SECOND, 5 * SECOND, 10 * SECOND],
+    ]);
+    expect(items[0].fadeOutUs).toBe(40_000);
+    expect(items[1].fadeInUs).toBe(40_000);
+  });
+
+  it("maps source analysis timings through a speed-aware clip", () => {
+    const project = projectWithClip();
+    const item = project.sequence.tracks.find((track) => track.name === "Main video")!.items[0];
+    item.playbackRate = 2;
+    const sourceStart = 4 * SECOND;
+    const timelineStart = item.startUs + SECOND;
+    const result = removeTimelineRanges(project, item.id, [{ startUs: timelineStart, endUs: timelineStart + SECOND }], { ripple: false });
+    const items = result.sequence.tracks.find((track) => track.name === "Main video")!.items;
+    expect(items[0].sourceOutUs).toBe(sourceStart);
+    expect(items[1].sourceInUs).toBe(6 * SECOND);
   });
 });

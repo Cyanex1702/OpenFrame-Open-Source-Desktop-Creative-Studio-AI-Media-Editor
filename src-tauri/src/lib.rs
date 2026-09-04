@@ -1,4 +1,5 @@
 mod advanced;
+mod analysis;
 mod design;
 mod diagnostics;
 mod error;
@@ -21,6 +22,8 @@ pub fn run() {
             advanced::generate_proxy,
             advanced::analyze_motion,
             advanced::transcribe_local,
+            analysis::analysis_cache_status,
+            analysis::clear_analysis_cache,
             design::save_design_file,
             design::read_design_text,
             design::remove_image_background,
@@ -49,6 +52,7 @@ pub fn run() {
             media::probe_media,
             media::save_voice_recording,
             media::analyze_audio,
+            media::detect_silences,
             export::export_project,
             export::export_project_with_plugin,
         ])

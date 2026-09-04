@@ -34,6 +34,12 @@ pub struct MediaAsset {
     #[serde(default = "default_proxy_status")]
     pub proxy_status: String,
     #[serde(default)]
+    pub proxy_resolution: Option<u32>,
+    #[serde(default)]
+    pub proxy_quality: Option<String>,
+    #[serde(default)]
+    pub proxy_source_fingerprint: Option<String>,
+    #[serde(default)]
     pub favorite: bool,
     #[serde(default)]
     pub has_audio: Option<bool>,
@@ -279,6 +285,41 @@ pub struct CaptionStyle {
     pub alignment: String,
     pub position_y: f32,
     pub word_highlight_color: String,
+    #[serde(default = "default_caption_preset")]
+    pub preset: String,
+    #[serde(default = "default_caption_display_mode")]
+    pub display_mode: String,
+    #[serde(default = "default_caption_animation")]
+    pub animation: String,
+    #[serde(default = "default_caption_animation_duration")]
+    pub animation_duration_us: i64,
+    #[serde(default = "default_caption_max_lines")]
+    pub max_lines: u8,
+    #[serde(default = "default_caption_max_words")]
+    pub max_words_per_line: u8,
+    #[serde(default = "default_caption_safe_margin")]
+    pub safe_margin: f32,
+}
+fn default_caption_preset() -> String {
+    "classic".into()
+}
+fn default_caption_display_mode() -> String {
+    "line".into()
+}
+fn default_caption_animation() -> String {
+    "none".into()
+}
+fn default_caption_animation_duration() -> i64 {
+    180_000
+}
+fn default_caption_max_lines() -> u8 {
+    2
+}
+fn default_caption_max_words() -> u8 {
+    7
+}
+fn default_caption_safe_margin() -> f32 {
+    0.08
 }
 impl Default for CaptionStyle {
     fn default() -> Self {
@@ -295,6 +336,13 @@ impl Default for CaptionStyle {
             alignment: "center".into(),
             position_y: 0.82,
             word_highlight_color: "#b9f75a".into(),
+            preset: default_caption_preset(),
+            display_mode: default_caption_display_mode(),
+            animation: default_caption_animation(),
+            animation_duration_us: default_caption_animation_duration(),
+            max_lines: default_caption_max_lines(),
+            max_words_per_line: default_caption_max_words(),
+            safe_margin: default_caption_safe_margin(),
         }
     }
 }
@@ -317,6 +365,12 @@ pub struct ProjectSettings {
     pub preview_quality: String,
     pub hardware_encoder: String,
     pub transcription_model_path: Option<String>,
+    #[serde(default = "default_proxy_resolution")]
+    pub proxy_resolution: u32,
+    #[serde(default = "default_proxy_quality")]
+    pub proxy_quality: String,
+    #[serde(default = "default_proxy_mode")]
+    pub proxy_mode: String,
 }
 impl Default for ProjectSettings {
     fn default() -> Self {
@@ -324,6 +378,9 @@ impl Default for ProjectSettings {
             preview_quality: "full".into(),
             hardware_encoder: "software".into(),
             transcription_model_path: None,
+            proxy_resolution: default_proxy_resolution(),
+            proxy_quality: default_proxy_quality(),
+            proxy_mode: default_proxy_mode(),
         }
     }
 }
@@ -417,6 +474,15 @@ fn default_proxy_status() -> String {
 fn default_workspace() -> String {
     "video".into()
 }
+fn default_proxy_resolution() -> u32 {
+    960
+}
+fn default_proxy_quality() -> String {
+    "balanced".into()
+}
+fn default_proxy_mode() -> String {
+    "manual".into()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -487,11 +553,19 @@ pub struct Project {
     pub active_sequence_id: String,
     #[serde(default)]
     pub settings: ProjectSettings,
+    #[serde(default)]
+    pub analyses: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub transcripts: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub tracking_data: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub image_guides: Vec<serde_json::Value>,
 }
 
 impl Project {
     pub fn validate(&self) -> AppResult<()> {
-        if self.schema_version != 1 {
+        if !(1..=2).contains(&self.schema_version) {
             return Err(AppError::InvalidInput(format!(
                 "Unsupported project schema {}",
                 self.schema_version
@@ -841,6 +915,23 @@ fn valid_caption(value: &Caption) -> bool {
         && value.style.position_y.is_finite()
         && (0.0..=1.0).contains(&value.style.position_y)
         && matches!(value.style.alignment.as_str(), "left" | "center" | "right")
+        && matches!(
+            value.style.preset.as_str(),
+            "classic" | "bold" | "minimal" | "boxed"
+        )
+        && matches!(
+            value.style.display_mode.as_str(),
+            "line" | "word" | "phrase"
+        )
+        && matches!(
+            value.style.animation.as_str(),
+            "none" | "pop" | "fade" | "slide-up"
+        )
+        && (50_000..=2_000_000).contains(&value.style.animation_duration_us)
+        && matches!(value.style.max_lines, 1 | 2)
+        && (1..=20).contains(&value.style.max_words_per_line)
+        && value.style.safe_margin.is_finite()
+        && (0.0..=0.25).contains(&value.style.safe_margin)
         && value.words.iter().all(|word| {
             word.start_us >= value.start_us
                 && word.end_us > word.start_us

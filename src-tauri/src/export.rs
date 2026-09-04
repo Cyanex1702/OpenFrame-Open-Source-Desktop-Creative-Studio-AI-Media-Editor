@@ -286,7 +286,7 @@ fn compositor_filter(
         previous = composed;
     }
     let mut final_filters = vec![format!("fps={:.6}", context.fps)];
-    final_filters.extend(captions.iter().map(caption_filter));
+    final_filters.extend(captions.iter().flat_map(caption_filters));
     final_filters.push("format=yuv420p".into());
     parts.push(format!("[{previous}]{}[v]", final_filters.join(",")));
 
@@ -784,16 +784,73 @@ fn tracking_expression(item: &TimelineItem, time: &str, horizontal: bool) -> Str
     }
     expression
 }
-fn caption_filter(caption: &Caption) -> String {
+fn caption_filters(caption: &Caption) -> Vec<String> {
+    if caption.style.display_mode == "word" && !caption.words.is_empty() {
+        return caption
+            .words
+            .iter()
+            .map(|word| {
+                caption_drawtext(
+                    caption,
+                    &word.text,
+                    word.start_us,
+                    word.end_us,
+                    &caption.style.word_highlight_color,
+                )
+            })
+            .collect();
+    }
+    vec![caption_drawtext(
+        caption,
+        &caption.text,
+        caption.start_us,
+        caption.end_us,
+        &caption.style.color,
+    )]
+}
+fn caption_drawtext(
+    caption: &Caption,
+    value: &str,
+    start_us: i64,
+    end_us: i64,
+    color: &str,
+) -> String {
     let style = &caption.style;
+    let margin = style.safe_margin.clamp(0.0, 0.25);
     let x = match style.alignment.as_str() {
-        "left" => "w*0.08",
-        "right" => "w-tw-w*0.08",
-        _ => "(w-tw)/2",
+        "left" => format!("w*{margin:.4}"),
+        "right" => format!("w-tw-w*{margin:.4}"),
+        _ => "(w-tw)/2".into(),
     };
-    let y = format!("h*{:.4}-th/2", style.position_y);
-    let text = filter_text(&caption.text);
-    format!("drawtext=font='{}':text='{}':fontsize={:.2}:fontcolor={}:borderw={:.2}:bordercolor={}:box=1:boxcolor={}@{:.3}:shadowx={}:shadowy={}:x={}:y={}:enable='between(t,{:.6},{:.6})'", filter_text(&style.font_family), text, style.font_size, style.color, style.stroke_width, style.stroke_color, style.background_color, style.background_opacity, if style.shadow { 2 } else { 0 }, if style.shadow { 2 } else { 0 }, x, y, caption.start_us as f64 / 1_000_000.0, caption.end_us as f64 / 1_000_000.0)
+    let start = start_us as f64 / 1_000_000.0;
+    let end = end_us as f64 / 1_000_000.0;
+    let duration =
+        (style.animation_duration_us.max(50_000) as f64 / 1_000_000.0).min((end - start).max(0.05));
+    let y = if style.animation == "slide-up" {
+        format!(
+            r"h*{:.4}-th/2+if(lt(t\,{:.6})\,({:.6}-t)/{:.6}*h*0.04\,0)",
+            style.position_y,
+            start + duration,
+            start + duration,
+            duration
+        )
+    } else {
+        format!(r"h*{:.4}-th/2", style.position_y)
+    };
+    let font_size = if style.animation == "pop" {
+        format!(
+            r"'{}*(0.82+0.18*min(1\,max(0\,(t-{start:.6})/{duration:.6})))'",
+            style.font_size
+        )
+    } else {
+        format!("{:.2}", style.font_size)
+    };
+    let alpha = if style.animation == "fade" {
+        format!(r":alpha='min(1\,max(0\,(t-{start:.6})/{duration:.6}))'")
+    } else {
+        String::new()
+    };
+    format!("drawtext=font='{}':text='{}':fontsize={}:fontcolor={}:borderw={:.2}:bordercolor={}:box=1:boxcolor={}@{:.3}:shadowx={}:shadowy={}:x={}:y={}:enable='between(t,{start:.6},{end:.6})'{}", filter_text(&style.font_family), filter_text(value), font_size, color, style.stroke_width, style.stroke_color, style.background_color, style.background_opacity, if style.shadow { 2 } else { 0 }, if style.shadow { 2 } else { 0 }, x, y, alpha)
 }
 fn filter_text(value: &str) -> String {
     value
@@ -940,6 +997,9 @@ mod tests {
             proxy_path: None,
             proxy_enabled: false,
             proxy_status: "none".into(),
+            proxy_resolution: None,
+            proxy_quality: None,
+            proxy_source_fingerprint: None,
             favorite: false,
             has_audio: Some(true),
         };
@@ -1026,6 +1086,9 @@ mod tests {
             proxy_path: None,
             proxy_enabled: false,
             proxy_status: "none".into(),
+            proxy_resolution: None,
+            proxy_quality: None,
+            proxy_source_fingerprint: None,
             favorite: false,
             has_audio: Some(true),
         };
@@ -1164,6 +1227,10 @@ mod tests {
             sequences: Vec::new(),
             active_sequence_id: String::new(),
             settings: Default::default(),
+            analyses: Vec::new(),
+            transcripts: Vec::new(),
+            tracking_data: Vec::new(),
+            image_guides: Vec::new(),
         };
         export(&project, &output, &ffmpeg, &ffprobe, None).unwrap();
         let probe_output = hidden_command(&ffprobe)

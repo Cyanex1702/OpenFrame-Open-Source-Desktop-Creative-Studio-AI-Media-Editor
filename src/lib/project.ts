@@ -30,7 +30,7 @@ export function createProject(name: string, preset: ProjectPreset): OpenFramePro
   const now = new Date().toISOString();
   const sequence = createSequence("Main sequence", preset);
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     id: id("project"),
     name: name.trim() || "Untitled project",
     createdAt: now,
@@ -42,7 +42,11 @@ export function createProject(name: string, preset: ProjectPreset): OpenFramePro
     sequence,
     sequences: [sequence],
     activeSequenceId: sequence.id,
-    settings: { previewQuality: "full", hardwareEncoder: "software" },
+    settings: { previewQuality: "full", hardwareEncoder: "software", proxyResolution: 960, proxyQuality: "balanced", proxyMode: "manual" },
+    analyses: [],
+    transcripts: [],
+    trackingData: [],
+    imageGuides: [],
   };
 }
 export function durationOf(project: OpenFrameProject): number {
@@ -250,6 +254,87 @@ export function rippleDeleteItems(project:OpenFrameProject,itemIds:string[]):Ope
   return touch({...project,sequence:{...project.sequence,tracks}});
 }
 
+export interface TimelineRange { startUs: number; endUs: number; }
+export interface RemoveTimelineRangeOptions { ripple?: boolean; crossfadeUs?: number; }
+
+export function timelineTimeForSource(item: TimelineItem, sourceUs: number): number {
+  const targetDistance = item.reversed ? item.sourceOutUs - sourceUs : sourceUs - item.sourceInUs;
+  const maximum = sourceDistanceAt(item, item.durationUs);
+  const bounded = Math.max(0, Math.min(maximum, targetDistance));
+  let low = 0, high = item.durationUs;
+  for (let index = 0; index < 28; index += 1) {
+    const middle = (low + high) / 2;
+    if (sourceDistanceAt(item, middle) < bounded) low = middle; else high = middle;
+  }
+  return Math.round(item.startUs + (low + high) / 2);
+}
+
+export function removeTimelineRanges(project: OpenFrameProject, itemId: string, requested: TimelineRange[], options: RemoveTimelineRangeOptions = {}): OpenFrameProject {
+  const target = locateItem(project, itemId);
+  if (!target || target.track.locked) return project;
+  const clipStart = target.item.startUs, clipEnd = clipStart + target.item.durationUs;
+  const ranges = mergeRanges(requested
+    .map((range) => [Math.max(clipStart, Math.min(range.startUs, range.endUs)), Math.min(clipEnd, Math.max(range.startUs, range.endUs))] as [number, number])
+    .filter(([start, end]) => end - start >= 20_000));
+  if (!ranges.length) return project;
+  const targetIds = new Set(linkedSelection(project, [itemId]));
+  const targetTrackIds = new Set(project.sequence.tracks.filter((track) => track.items.some((item) => targetIds.has(item.id))).map((track) => track.id));
+  const crossfadeUs = Math.max(0, Math.min(250_000, options.crossfadeUs ?? 30_000));
+  const shiftAt = (timeUs: number) => options.ripple === false ? 0 : ranges.reduce((sum, [start, end]) => sum + (timeUs >= end ? end - start : 0), 0);
+  const generated: TimelineItem[] = [];
+  const tracks = project.sequence.tracks.map((track) => {
+    if (track.locked || !targetTrackIds.has(track.id)) return track;
+    const items = track.items.flatMap((item) => {
+      if (!targetIds.has(item.id)) return [{ ...item, startUs: Math.max(0, item.startUs - shiftAt(item.startUs)) }];
+      const boundaries = [item.startUs, item.startUs + item.durationUs, ...ranges.flatMap(([start, end]) => [Math.max(item.startUs, start), Math.min(item.startUs + item.durationUs, end)])].sort((a, b) => a - b);
+      const unique = [...new Set(boundaries)].filter((time) => time >= item.startUs && time <= item.startUs + item.durationUs);
+      const pieces = unique.slice(0, -1).flatMap((start, index) => {
+        const end = unique[index + 1], middle = (start + end) / 2;
+        if (end - start < 20_000 || ranges.some(([from, to]) => middle >= from && middle < to)) return [];
+        const localStart = start - item.startUs, localEnd = end - item.startUs;
+        const fromSource = sourceTimeAt(item, start), toSource = sourceTimeAt(item, end);
+        const piece: TimelineItem = {
+          ...structuredClone(item),
+          id: start === item.startUs ? item.id : id("item"),
+          startUs: Math.max(0, start - shiftAt(start)),
+          durationUs: end - start,
+          sourceInUs: item.reversed ? toSource : fromSource,
+          sourceOutUs: item.reversed ? fromSource : toSource,
+          fadeInUs: start === item.startUs ? Math.min(item.fadeInUs, end - start) : Math.min(crossfadeUs, (end - start) / 2),
+          fadeOutUs: end === item.startUs + item.durationUs ? Math.min(item.fadeOutUs, end - start) : Math.min(crossfadeUs, (end - start) / 2),
+          transitionIn: start === item.startUs ? { ...item.transitionIn, durationUs: Math.min(item.transitionIn.durationUs, (end - start) / 2) } : defaultTransition(),
+          transitionOut: end === item.startUs + item.durationUs ? { ...item.transitionOut, durationUs: Math.min(item.transitionOut.durationUs, (end - start) / 2) } : defaultTransition(),
+          keyframes: item.keyframes.filter((frame) => frame.timeUs >= localStart && frame.timeUs <= localEnd).map((frame) => ({ ...frame, timeUs: frame.timeUs - localStart })),
+          speedPoints: item.speedPoints.filter((point) => point.timeUs >= localStart && point.timeUs <= localEnd).map((point) => ({ ...point, timeUs: point.timeUs - localStart })),
+          linkedItemIds: [],
+        };
+        generated.push(piece);
+        return [piece];
+      });
+      return pieces;
+    });
+    return { ...track, items };
+  });
+  for (const piece of generated) {
+    piece.linkedItemIds = generated.filter((candidate) => candidate.id !== piece.id && candidate.startUs === piece.startUs && Math.abs(candidate.durationUs - piece.durationUs) < 2_000).map((candidate) => candidate.id);
+  }
+  const mapRippleTime = (timeUs: number) => {
+    if (options.ripple === false) return timeUs;
+    let result = timeUs;
+    for (const [start, end] of ranges) {
+      if (timeUs >= end) result -= end - start;
+      else if (timeUs > start) result -= timeUs - start;
+    }
+    return Math.max(0, result);
+  };
+  const captions = options.ripple === false ? project.sequence.captions : project.sequence.captions
+    .filter((caption) => !ranges.some(([start, end]) => caption.startUs >= start && caption.endUs <= end))
+    .map((caption) => ({ ...caption, startUs: mapRippleTime(caption.startUs), endUs: Math.max(mapRippleTime(caption.startUs) + 20_000, mapRippleTime(caption.endUs)) }));
+  const markers = options.ripple === false ? project.sequence.markers : project.sequence.markers
+    .filter((marker) => !ranges.some(([start, end]) => marker.timeUs > start && marker.timeUs < end))
+    .map((marker) => ({ ...marker, timeUs: mapRippleTime(marker.timeUs) }));
+  return touch({ ...project, sequence: { ...project.sequence, tracks, captions, markers } });
+}
 export function slipItem(project:OpenFrameProject,itemId:string,deltaUs:number):OpenFrameProject{
   const ids=new Set(linkedSelection(project,[itemId]));const tracks=project.sequence.tracks.map((track)=>({...track,items:track.locked?track.items:track.items.map((item)=>{if(!ids.has(item.id)||item.kind==="image")return item;const asset=project.assets.find((value)=>value.id===item.assetId),sourceDelta=Math.round(deltaUs*item.playbackRate),bounded=Math.max(-item.sourceInUs,Math.min(sourceDelta,(asset?.durationUs??item.sourceOutUs)-item.sourceOutUs));return{...item,sourceInUs:item.sourceInUs+bounded,sourceOutUs:item.sourceOutUs+bounded};})}));return touch({...project,sequence:{...project.sequence,tracks}});
 }
@@ -511,9 +596,15 @@ export function normalizeProject(project: OpenFrameProject): OpenFrameProject {
   return {
     ...project,
     workspace: project.workspace ?? "video",
+    assets: project.assets.map((asset) => ({ ...asset, proxyEnabled: (project.settings?.proxyMode ?? "manual") === "off" ? false : asset.proxyEnabled })),
     favoriteAssetIds: project.favoriteAssetIds ?? project.assets.filter((asset) => asset.favorite).map((asset) => asset.id),
     design: normalizeDesign(project.design, sequence.width, sequence.height),
-    settings: project.settings ?? { previewQuality: "full", hardwareEncoder: "software" },
+    schemaVersion: 2,
+    settings: Object.assign({ previewQuality: "full" as const, hardwareEncoder: "software" as const, proxyResolution: 960 as const, proxyQuality: "balanced" as const, proxyMode: "manual" as const }, project.settings ?? {}),
+    analyses: project.analyses ?? [],
+    transcripts: project.transcripts ?? [],
+    trackingData: project.trackingData ?? [],
+    imageGuides: project.imageGuides ?? [],
     sequence,
     sequences: sequences.map((candidate) => candidate.id === sequence.id ? sequence : candidate),
     activeSequenceId: sequence.id,
@@ -617,7 +708,7 @@ export function sourceDistanceAt(item: TimelineItem, localUs: number): number {
   return distance;
 }
 
-export function defaultCaptionStyle(): CaptionStyle { return { fontFamily: "Arial", fontSize: 54, fontWeight: 700, color: "#ffffff", strokeColor: "#000000", strokeWidth: 3, backgroundColor: "#000000", backgroundOpacity: .55, shadow: true, alignment: "center", positionY: .82, wordHighlightColor: "#b9f75a" }; }
+export function defaultCaptionStyle(): CaptionStyle { return { fontFamily: "Arial", fontSize: 54, fontWeight: 700, color: "#ffffff", strokeColor: "#000000", strokeWidth: 3, backgroundColor: "#000000", backgroundOpacity: .55, shadow: true, alignment: "center", positionY: .82, wordHighlightColor: "#b9f75a", preset: "classic", displayMode: "line", animation: "none", animationDurationUs: 180_000, maxLines: 2, maxWordsPerLine: 7, safeMargin: .08 }; }
 function normalizedSpeedPoints(item: TimelineItem) { return item.speedPoints.filter((point) => point.timeUs >= 0 && point.timeUs <= item.durationUs).sort((a, b) => a.timeUs - b.timeUs); }
 function interpolateRate(from: number, next: SpeedPoint, progress: number) { return lerp(from, next.rate, ease(progress, next.easing)); }
 function normalizeSpeedPoint(point: SpeedPoint): SpeedPoint { return { ...point, timeUs: finiteOr(point.timeUs, 0), rate: finiteOr(point.rate, 1), easing: point.easing ?? "linear" }; }

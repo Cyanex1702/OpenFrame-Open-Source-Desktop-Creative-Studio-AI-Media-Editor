@@ -127,6 +127,13 @@ export interface CaptionStyle {
   alignment: "left" | "center" | "right";
   positionY: number;
   wordHighlightColor: string;
+  preset: "classic" | "bold" | "minimal" | "boxed";
+  displayMode: "line" | "word" | "phrase";
+  animation: "none" | "pop" | "fade" | "slide-up";
+  animationDurationUs: number;
+  maxLines: 1 | 2;
+  maxWordsPerLine: number;
+  safeMargin: number;
 }
 
 export interface Caption {
@@ -142,6 +149,83 @@ export interface ProjectSettings {
   previewQuality: "full" | "half" | "quarter" | "proxy";
   hardwareEncoder: "software" | "h264_nvenc" | "h264_qsv" | "h264_amf";
   transcriptionModelPath?: string;
+  proxyResolution: 540 | 720 | 960;
+  proxyQuality: "small" | "balanced" | "high";
+  proxyMode: "off" | "manual" | "automatic";
+}
+
+export type AnalysisKind = "waveform" | "beats" | "silence" | "transcript" | "motion" | "segmentation" | "depth" | "edges" | "pose" | "normals" | "media-index";
+export type AnalysisStatus = "current" | "stale" | "missing" | "error";
+
+export interface AnalysisReference {
+  id: string;
+  assetId: string;
+  kind: AnalysisKind;
+  processorId: string;
+  processorVersion: string;
+  parametersHash: string;
+  sourceFingerprint: string;
+  createdAt: string;
+  status: AnalysisStatus;
+  artifactKey?: string;
+  summary?: Record<string, string | number | boolean>;
+}
+
+export interface TranscriptWord {
+  id: string;
+  text: string;
+  startUs: number;
+  endUs: number;
+  confidence?: number;
+  filler?: boolean;
+  removed?: boolean;
+}
+
+export interface TranscriptSegment {
+  id: string;
+  startUs: number;
+  endUs: number;
+  speaker?: string;
+  words: TranscriptWord[];
+}
+
+export interface TranscriptDocument {
+  id: string;
+  assetId: string;
+  sequenceId: string;
+  itemId?: string;
+  language?: string;
+  processorId: string;
+  processorVersion: string;
+  createdAt: string;
+  segments: TranscriptSegment[];
+}
+
+export interface TrackingData {
+  id: string;
+  assetId: string;
+  name: string;
+  regionX: number;
+  regionY: number;
+  regionWidth: number;
+  regionHeight: number;
+  points: TrackingPoint[];
+  processorId: string;
+  processorVersion: string;
+  createdAt: string;
+}
+
+export interface ImageGuide {
+  id: string;
+  assetId: string;
+  kind: "depth" | "edges" | "pose" | "normals";
+  name: string;
+  artifactKey: string;
+  width: number;
+  height: number;
+  processorId: string;
+  processorVersion: string;
+  createdAt: string;
 }
 export interface Rational {
   numerator: number;
@@ -164,6 +248,9 @@ export interface MediaAsset {
   proxyPath?: string;
   proxyEnabled?: boolean;
   proxyStatus?: "none" | "generating" | "ready" | "error";
+  proxyResolution?: 540 | 720 | 960;
+  proxyQuality?: "small" | "balanced" | "high";
+  proxySourceFingerprint?: string;
   favorite?: boolean;
   hasAudio?: boolean;
 }
@@ -247,7 +334,7 @@ export interface Sequence {
 }
 
 export interface OpenFrameProject {
-  schemaVersion: 1;
+  schemaVersion: 2;
   id: string;
   name: string;
   createdAt: string;
@@ -261,6 +348,10 @@ export interface OpenFrameProject {
   sequences: Sequence[];
   activeSequenceId: string;
   settings: ProjectSettings;
+  analyses: AnalysisReference[];
+  transcripts: TranscriptDocument[];
+  trackingData: TrackingData[];
+  imageGuides: ImageGuide[];
 }
 
 export interface ProjectPreset {

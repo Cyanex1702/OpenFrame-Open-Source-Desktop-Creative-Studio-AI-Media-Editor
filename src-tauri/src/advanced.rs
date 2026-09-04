@@ -1,4 +1,5 @@
 use crate::{
+    analysis,
     error::{AppError, AppResult},
     media::{hidden_command, media_binary, probe},
 };
@@ -7,6 +8,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+use tauri::Manager;
 use uuid::Uuid;
 
 #[derive(Debug, Serialize)]
@@ -26,6 +28,14 @@ pub struct MotionPoint {
     pub y: f32,
     pub confidence: f32,
 }
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyResult {
+    pub path: String,
+    pub source_fingerprint: String,
+    pub resolution: u32,
+    pub quality: String,
+}
 
 #[tauri::command]
 pub async fn detect_media_capabilities(app: tauri::AppHandle) -> AppResult<MediaCapabilities> {
@@ -36,12 +46,54 @@ pub async fn detect_media_capabilities(app: tauri::AppHandle) -> AppResult<Media
 }
 
 #[tauri::command]
-pub async fn generate_proxy(path: String, app: tauri::AppHandle) -> AppResult<String> {
+pub async fn generate_proxy(
+    path: String,
+    resolution: u32,
+    quality: String,
+    app: tauri::AppHandle,
+) -> AppResult<ProxyResult> {
+    if !matches!(resolution, 540 | 720 | 960) {
+        return Err(AppError::InvalidInput(
+            "Proxy resolution must be 540, 720, or 960".into(),
+        ));
+    }
+    if !matches!(quality.as_str(), "small" | "balanced" | "high") {
+        return Err(AppError::InvalidInput(
+            "Unknown proxy quality preset".into(),
+        ));
+    }
     let source = PathBuf::from(path);
     let ffmpeg = media_binary(&app, "ffmpeg");
-    tauri::async_runtime::spawn_blocking(move || generate_proxy_file(&source, &ffmpeg))
-        .await
-        .map_err(|error| AppError::Media(error.to_string()))?
+    let directory = app
+        .path()
+        .app_cache_dir()
+        .map_err(|error| AppError::Io(std::io::Error::other(error)))?
+        .join("proxies-v1");
+    let parameters = format!("resolution={resolution};quality={quality}");
+    let (key, fingerprint) = analysis::cache_key(&source, "video-proxy", "1", &parameters)?;
+    let target = directory.join(format!("{key}.mp4"));
+    let target_for_worker = target.clone();
+    let quality_for_worker = quality.clone();
+    let path = tauri::async_runtime::spawn_blocking(move || {
+        generate_proxy_file(
+            &source,
+            &ffmpeg,
+            &target_for_worker,
+            resolution,
+            &quality_for_worker,
+        )
+    })
+    .await
+    .map_err(|error| AppError::Media(error.to_string()))??;
+    app.asset_protocol_scope()
+        .allow_file(&target)
+        .map_err(|error| AppError::Media(format!("Could not authorize proxy preview: {error}")))?;
+    Ok(ProxyResult {
+        path,
+        source_fingerprint: fingerprint,
+        resolution,
+        quality,
+    })
 }
 
 #[tauri::command]
@@ -164,29 +216,42 @@ fn detect_capabilities(ffmpeg: &Path) -> AppResult<MediaCapabilities> {
     })
 }
 
-fn generate_proxy_file(source: &Path, ffmpeg: &Path) -> AppResult<String> {
+fn generate_proxy_file(
+    source: &Path,
+    ffmpeg: &Path,
+    target: &Path,
+    resolution: u32,
+    quality: &str,
+) -> AppResult<String> {
     if !source.is_file() {
         return Err(AppError::InvalidInput(
             "The source media file does not exist".into(),
         ));
     }
-    let stem = source
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .unwrap_or("media");
-    let target = source.with_file_name(format!("{stem}.openframe-proxy.mp4"));
+    if target.is_file() && fs::metadata(target)?.len() > 1024 {
+        return Ok(target.to_string_lossy().into_owned());
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let crf = match quality {
+        "small" => "32",
+        "high" => "23",
+        _ => "28",
+    };
+    let scale = format!("scale=w='min({resolution},iw)':h=-2");
     let output = hidden_command(ffmpeg)
         .args(["-y", "-i"])
         .arg(source)
         .args([
             "-vf",
-            "scale=w='min(960,iw)':h=-2",
+            &scale,
             "-c:v",
             "libx264",
             "-preset",
             "veryfast",
             "-crf",
-            "28",
+            crf,
             "-pix_fmt",
             "yuv420p",
             "-c:a",
@@ -196,7 +261,7 @@ fn generate_proxy_file(source: &Path, ffmpeg: &Path) -> AppResult<String> {
             "-movflags",
             "+faststart",
         ])
-        .arg(&target)
+        .arg(target)
         .output()
         .map_err(|_| AppError::MissingFfmpeg)?;
     check(output)?;
@@ -335,7 +400,9 @@ mod tests {
             .unwrap();
         assert!(status.success());
         let original = fs::metadata(&source).unwrap().len();
-        let proxy = generate_proxy_file(&source, &vendor("ffmpeg")).unwrap();
+        let target = directory.join("proxy.mp4");
+        let proxy =
+            generate_proxy_file(&source, &vendor("ffmpeg"), &target, 540, "balanced").unwrap();
         assert!(Path::new(&proxy).is_file());
         assert_eq!(fs::metadata(&source).unwrap().len(), original);
         let points = analyze_motion_file(&source, &vendor("ffmpeg"), &vendor("ffprobe")).unwrap();

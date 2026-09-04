@@ -1,71 +1,38 @@
-# JavaScript dependencies and frontend build output
+# Dependencies and generated builds
 node_modules/
 dist/
-.vite/
-*.tsbuildinfo
-
-# Rust / Tauri build output
 src-tauri/target/
-target/
-
-# Packaged installers and generated release artifacts
 artifacts/
-
-# Logs, diagnostics, QA screenshots, and generated test output
-*.log
-*.stdout.log
-*.stderr.log
-native-test.*.log
-qa-*.png
-qa-*.jpg
-qa-*.jpeg
 coverage/
-test-results/
-playwright-report/
-
-# Local tooling and repository audit output
 .tools/
-github-audit.txt
-github-status.txt
 
-# Environment files and local secrets
+# FFmpeg is restored locally by scripts/setup-ffmpeg.ps1
+vendor/ffmpeg/bin/*
+!vendor/ffmpeg/bin/.gitkeep
+vendor/*.7z
+vendor/ffmpeg/*.7z
+
+# Local configuration and secrets
 .env
 .env.*
 !.env.example
 *.pem
-*.key
 *.p12
 *.pfx
-credentials*.json
-service-account*.json
-secrets*.json
+*.key
 
-# Local databases / runtime state
-*.db
-*.db-shm
-*.db-wal
-*.sqlite
-*.sqlite3
+# Logs and local QA output
+*.log
+*.stdout.log
+*.stderr.log
+qa-*.png
+qa-*.jpg
+native-test.*.log
+github-audit.txt
 
-# Downloaded local AI model payloads (not source)
-*.gguf
-ggml-*.bin
-models/
-
-# Vendor download archives; keep the extracted, licensed runtime files instead
-vendor/*.7z
-vendor/**/*.7z
-
-# OS / editor metadata
+# Editors and operating systems
 .DS_Store
 Thumbs.db
-Desktop.ini
 .idea/
 .vscode/
-
-# Temporary/editor backup files
-*.tmp
-*.temp
-*.bak
 *.swp
-*~

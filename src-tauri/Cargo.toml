@@ -1,6 +1,6 @@
 [package]
 name = "openframe"
-version = "0.12.0"
+version = "0.13.0"
 description = "The free, open-source creative studio."
 authors = ["OpenFrame contributors"]
 edition = "2021"

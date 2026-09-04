@@ -100,7 +100,7 @@ export function createDesignProject(name: string, preset: ProjectPreset): OpenFr
   const page = createDesignPage(preset.width, preset.height);
   const sequence = { id: id("sequence"), name: "Video interoperability", width: preset.width, height: preset.height, frameRate: preset.frameRate, tracks: [], captions: [], markers: [] };
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     id: id("project"),
     name: name.trim() || "Untitled design",
     createdAt: now,
@@ -112,7 +112,11 @@ export function createDesignProject(name: string, preset: ProjectPreset): OpenFr
     sequences: [sequence],
     activeSequenceId: sequence.id,
     design: { ...createDesignDocument(preset.width, preset.height), activePageId: page.id, pages: [page] },
-    settings: { previewQuality: "full", hardwareEncoder: "software" },
+    settings: { previewQuality: "full", hardwareEncoder: "software", proxyResolution: 960, proxyQuality: "balanced", proxyMode: "manual" },
+    analyses: [],
+    transcripts: [],
+    trackingData: [],
+    imageGuides: [],
   };
 }
 export function activeDesignPage(project: OpenFrameProject): DesignPage {

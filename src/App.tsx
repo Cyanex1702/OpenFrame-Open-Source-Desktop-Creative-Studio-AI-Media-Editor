@@ -5,6 +5,7 @@ import { useEffect } from "react";
 import { autosaveProject, getPluginStatus } from "./lib/native";
 import { restorePluginTheme, setPluginSnapshot } from "./lib/plugins";
 import { useEditor } from "./store/editor-store";
+import { TaskCenter } from "./components/TaskCenter";
 
 export default function App() {
   const { present, open, dirty } = useEditor();
@@ -14,8 +15,10 @@ export default function App() {
     const timer = window.setTimeout(() => { void autosaveProject(present).catch(() => undefined); }, 1500);
     return () => window.clearTimeout(timer);
   }, [present, dirty]);
-  if (!present) return <Home onOpen={open} />;
-  return present.workspace === "design"
-    ? <DesignWorkspace onHome={() => open(null)} />
-    : <Editor onHome={() => open(null)} />;
+  const content = !present
+    ? <Home onOpen={open} />
+    : present.workspace === "design"
+      ? <DesignWorkspace onHome={() => open(null)} />
+      : <Editor onHome={() => open(null)} />;
+  return <>{content}<TaskCenter /></>;
 }
