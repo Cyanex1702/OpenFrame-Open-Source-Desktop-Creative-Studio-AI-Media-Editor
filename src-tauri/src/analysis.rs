@@ -133,6 +133,26 @@ pub fn clear_analysis_cache(app: tauri::AppHandle) -> AppResult<AnalysisCacheSta
             fs::remove_file(path)?;
         }
     }
+    let proxies = app
+        .path()
+        .app_cache_dir()
+        .map_err(|error| AppError::Io(std::io::Error::other(error)))?
+        .join("proxies-v1");
+    if proxies.is_dir() {
+        for entry in fs::read_dir(proxies)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext == "mp4" || ext == "png")
+                && !path.to_string_lossy().ends_with(".tmp.mp4")
+                && !path.to_string_lossy().ends_with(".tmp.png")
+            {
+                fs::remove_file(path)?;
+            }
+        }
+    }
     status(&directory)
 }
 

@@ -1,4 +1,6 @@
-import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
+import { runBackgroundTask } from "./jobs";
+import { version as appVersion } from "../../package.json";
+import { Channel, convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type { MediaAsset, OpenFrameProject } from "../types/project";
 import { flattenCompoundProject, id, normalizeProject, SECOND } from "./project";
@@ -11,6 +13,7 @@ interface ProbeResult {
   codec?: string;
   sizeBytes?: number;
   hasAudio?: boolean;
+  proxyPath?: string;
 }
 
 export interface AudioAnalysis {
@@ -44,12 +47,16 @@ export async function pickAndProbeMedia(): Promise<MediaAsset[]> {
   const paths = await open({
     multiple: true,
     directory: false,
-    filters: [{ name: "Media", extensions: ["mp4", "mov", "mkv", "webm", "mp3", "wav", "m4a", "aac", "flac", "png", "jpg", "jpeg", "webp", "gif"] }],
+    filters: [{ name: "Media", extensions: ["mp4", "mov", "mkv", "webm", "mp3", "wav", "m4a", "aac", "flac", "png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "avif"] }],
   });
   if (!paths) return [];
+  return probeMediaPaths(paths);
+}
+
+export async function probeMediaPaths(paths: string[]): Promise<MediaAsset[]> {
   const results = await Promise.allSettled(paths.map(async (path) => {
     const probe = await invoke<ProbeResult>("probe_media", { path });
-    return { id: id("asset"), name: fileName(path), path, ...probe };
+    return { id: id("asset"), name: fileName(path), path, ...probe, proxyEnabled: !!probe.proxyPath };
   }));
   const assets = results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
   if (!assets.length && results.length) {
@@ -118,11 +125,36 @@ export async function openRecent(projectId: string, path?: string): Promise<Open
   return raw ? normalizeProject(JSON.parse(raw) as OpenFrameProject) : null;
 }
 
+function queueExport(command: string, label: string, args: Record<string, unknown>): Promise<string> {
+  return runBackgroundTask({
+    kind: "export",
+    label,
+    run: async ({ id, signal, report }) => {
+      const progress = new Channel<number>();
+      let cancelled = false;
+      const stop = () => {
+        if (cancelled) return;
+        void invoke<boolean>("cancel_job", { id }).then((found) => { cancelled = found; }).catch(console.error);
+      };
+      progress.onmessage = (value) => {
+        if (signal.aborted) stop();
+        else report(value, "Rendering video");
+      };
+      signal.addEventListener("abort", stop, { once: true });
+      try {
+        return await invoke<string>(command, { ...args, jobId: id, progress });
+      } finally {
+        signal.removeEventListener("abort", stop);
+      }
+    },
+  });
+}
+
 export async function exportProject(project: OpenFrameProject): Promise<string | null> {
   if (!isTauri()) throw new Error("MP4 export requires the desktop app and FFmpeg.");
   const path = await save({ defaultPath: `${safeFileName(project.name)}.mp4`, filters: [{ name: "MP4 Video", extensions: ["mp4"] }] });
   if (!path) return null;
-  return invoke<string>("export_project", { project: flattenCompoundProject(project), outputPath: path });
+  return queueExport("export_project", "Export MP4", { project: flattenCompoundProject(project), outputPath: path });
 }
 
 export interface MediaCapabilities { filters: string[]; hardwareEncoders: string[]; semanticBackgroundModelInstalled: boolean; transcriptionModelInstalled: boolean; }
@@ -138,8 +170,7 @@ export async function saveVoiceRecording(blob: Blob): Promise<MediaAsset> {
     const [asset] = await browserFilesToAssets([new File([blob], `Voice over.${extension}`, { type: blob.type || `audio/${extension}` })]);
     return { ...asset, name: "Voice over", previewUrl: URL.createObjectURL(blob) };
   }
-  const data = Array.from(new Uint8Array(await blob.arrayBuffer()));
-  const path = await invoke<string>("save_voice_recording", { data, extension });
+  const path = await invoke<string>("save_voice_recording", await blob.arrayBuffer(), { headers: { "x-openframe-extension": extension } });
   const probe = await invoke<ProbeResult>("probe_media", { path });
   return { id: id("asset"), name: `Voice over ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.${extension}`, path, ...probe };
 }
@@ -167,7 +198,7 @@ export async function generateProxy(path: string, resolution: 540 | 720 | 960 = 
 export async function analyzeMotion(path: string): Promise<MotionPoint[]> { if (!isTauri()) throw new Error("Motion analysis requires the desktop app."); return invoke("analyze_motion", { path }); }
 export async function pickLutFile(): Promise<string | undefined> { if (!isTauri()) return undefined; return await open({ multiple: false, directory: false, filters: [{ name: "3D LUT", extensions: ["cube", "3dl"] }] }) ?? undefined; }
 export async function pickTranscriptionModel(): Promise<string | undefined> { if (!isTauri()) return undefined; return await open({ multiple: false, directory: false, filters: [{ name: "Whisper model", extensions: ["bin", "gguf"] }] }) ?? undefined; }
-export async function transcribeLocal(path: string, modelPath: string): Promise<string> { if (!isTauri()) throw new Error("Local transcription requires the desktop app."); return invoke("transcribe_local", { path, modelPath }); }
+export async function transcribeLocal(path: string, modelPath: string, language = "auto", translate = false): Promise<string> { if (!isTauri()) throw new Error("Local transcription requires the desktop app."); return invoke("transcribe_local", { path, modelPath, language, translate }); }
 export function recentProjects() {
   try { return JSON.parse(localStorage.getItem("openframe.recents") ?? "[]") as Array<{ id: string; name: string; path?: string; modifiedAt: string; width: number; height: number }>; }
   catch { return []; }
@@ -252,7 +283,7 @@ export async function removeModel(modelId: string): Promise<void> {
 }
 export async function pickAndInstallWhisperRuntime(): Promise<string | undefined> {
   if (!isTauri()) return undefined;
-  const path = await open({ multiple: false, directory: false, filters: [{ name: "whisper.cpp runtime", extensions: ["exe"] }] }) ?? undefined;
+  const path = await open({ multiple: false, directory: false, filters: [{ name: "Whisper v1.8.3 x64 ZIP or extracted whisper-cli.exe", extensions: ["zip", "exe"] }] }) ?? undefined;
   return path ? invoke<string>("install_whisper_runtime", { path }) : undefined;
 }
 export async function openDependencyPage(url: string): Promise<void> {
@@ -354,7 +385,7 @@ export async function downloadPluginModel(pluginId: string, modelId: string): Pr
   return invoke("download_plugin_model", { pluginId, modelId });
 }
 export async function diagnosticsStatus(): Promise<DiagnosticsStatus> {
-  if (!isTauri()) return { appVersion: "0.8.0-web", buildProfile: "browser", target: "web", operatingSystem: "browser", architecture: "unknown", logPath: "", ffmpegAvailable: false, ffprobeAvailable: false, installedPlugins: 0, installedModelFiles: 0, updateChannelConfigured: false, updateMessage: "Browser preview has no signed update channel." };
+  if (!isTauri()) return { appVersion: `${appVersion}-web`, buildProfile: "browser", target: "web", operatingSystem: "browser", architecture: "unknown", logPath: "", ffmpegAvailable: false, ffprobeAvailable: false, installedPlugins: 0, installedModelFiles: 0, updateChannelConfigured: false, updateMessage: "Browser preview has no signed update channel." };
   return invoke("diagnostics_status");
 }
 export async function writeAppLog(level: "info" | "warning" | "error", event: string, message: string): Promise<void> {
@@ -377,5 +408,5 @@ export async function exportProjectWithPlugin(project: OpenFrameProject, pluginI
   if (!isTauri()) throw new Error("Plugin export requires the desktop app.");
   const path = await save({ defaultPath: `${safeFileName(project.name)}-${safeFileName(label)}.mp4`, filters: [{ name: "MP4 Video", extensions: ["mp4"] }] });
   if (!path) return null;
-  return invoke<string>("export_project_with_plugin", { project: flattenCompoundProject(project), outputPath: path, pluginId, exporterId });
+  return queueExport("export_project_with_plugin", label, { project: flattenCompoundProject(project), outputPath: path, pluginId, exporterId });
 }

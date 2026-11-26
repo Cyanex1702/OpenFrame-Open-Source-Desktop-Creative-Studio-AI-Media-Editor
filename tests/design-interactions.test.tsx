@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { useEffect } from "react";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DesignWorkspace } from "../src/components/DesignWorkspace";
@@ -32,12 +32,12 @@ describe("design workspace interactions", () => {
 
   it("organizes pages and opens the optional model center", async () => {
     const user = userEvent.setup();
-    renderDesign();
+    const view = renderDesign();
     await user.click(await screen.findByRole("button", { name: "Models" }));
     expect(await screen.findByRole("dialog", { name: /models & dependencies/i })).toBeTruthy();
     expect(screen.getByText(/nothing is fetched without your click/i)).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Close model center" }));
-    await user.click(screen.getByRole("button", { name: /Page$/ }));
+    await user.click(within(view.container.querySelector(".design-library")!).getByRole("button", { name: "Add design page" }));
     await waitFor(() => expect(screen.getByText(/2 pages/)).toBeTruthy());
   });
 

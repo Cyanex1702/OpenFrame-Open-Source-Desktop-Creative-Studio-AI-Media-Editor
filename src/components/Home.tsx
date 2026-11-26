@@ -1,3 +1,4 @@
+import { version as appVersion } from "../../package.json";
 import { useEffect, useMemo, useState } from "react";
 import { Check, Clock3, Film, FolderOpen, Palette, Plus, Search, ShieldCheck, Sparkles, X, Plug, RotateCcw, Trash2, AlertTriangle } from "lucide-react";
 import { createDesignProject } from "../lib/design";
@@ -10,6 +11,7 @@ import { EcosystemCenter } from "./EcosystemCenter";
 export function Home({ onOpen }: { onOpen: (project: OpenFrameProject) => void }) {
   const [creating, setCreating] = useState(false);
   const [query, setQuery] = useState("");
+  const [openError, setOpenError] = useState("");
   const [ecosystem, setEcosystem] = useState(false);
   const [recoveries, setRecoveries] = useState<OpenFrameProject[]>([]);
   useEffect(() => { void recoverableProjects().then(setRecoveries).catch(() => setRecoveries([])); }, []);
@@ -18,9 +20,14 @@ export function Home({ onOpen }: { onOpen: (project: OpenFrameProject) => void }
     [query],
   );
 
-  async function chooseProject() {
-    const project = await openProject();
-    if (project) onOpen(project);
+  async function loadProject(load: () => Promise<OpenFrameProject | null>) {
+    setOpenError("");
+    try {
+      const project = await load();
+      if (project) onOpen(project);
+    } catch (error) {
+      setOpenError("Could not open project: " + String(error));
+    }
   }
 
   return <main className="home-shell">
@@ -32,7 +39,7 @@ export function Home({ onOpen }: { onOpen: (project: OpenFrameProject) => void }
         <p>A focused, private video and visual-design workspace with no account, no watermark, and no cloud between you and your work.</p>
         <div className="hero-actions">
           <button className="button primary large" onClick={() => setCreating(true)}><Plus size={18} /> New project</button>
-          <button className="button ghost large" onClick={() => void chooseProject()}><FolderOpen size={18} /> Open project</button>
+          <button className="button ghost large" onClick={() => void loadProject(openProject)}><FolderOpen size={18} /> Open project</button>
         </div>
       </div>
       <div className="hero-art" aria-hidden="true">
@@ -41,6 +48,7 @@ export function Home({ onOpen }: { onOpen: (project: OpenFrameProject) => void }
         <span className="orbit-dot one" /><span className="orbit-dot two" />
       </div>
     </section>
+    {openError && <p className="backup-entry" role="alert">{openError}</p>}
     {!!recoveries.length && <section className="recovery-section">
       <div className="recovery-heading"><AlertTriangle size={17}/><div><strong>Recovered autosaves</strong><small>OpenFrame found edits saved before the project was closed or interrupted.</small></div></div>
       <div className="recovery-list">{recoveries.map((recovery) => <article key={recovery.id}><div><strong>{recovery.name}</strong><small>{recovery.sequence.name} · {new Date(recovery.modifiedAt).toLocaleString()}</small></div><button className="button primary compact" onClick={() => onOpen(recovery)}><RotateCcw size={13}/> Restore</button><button className="icon-button" title={`Discard recovery for ${recovery.name}`} onClick={() => { void discardRecovery(recovery.id).then(() => setRecoveries((current) => current.filter((item) => item.id !== recovery.id))); }}><Trash2 size={14}/></button></article>)}</div>
@@ -51,13 +59,14 @@ export function Home({ onOpen }: { onOpen: (project: OpenFrameProject) => void }
         <label className="search-field"><Search size={16} /><input placeholder="Search projects" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
       </div>
       {recents.length ? <div className="recent-grid">{recents.map((recent) =>
-        <button className="recent-card" key={recent.id} onClick={async () => { const project = await openRecent(recent.id, recent.path); if (project) onOpen(project); }}>
+        <button className="recent-card" key={recent.id} onClick={() => void loadProject(() => openRecent(recent.id, recent.path))}>
           <div className="recent-thumb"><span>{recent.width} × {recent.height}</span><Film size={20} /></div>
           <strong>{recent.name}</strong><small><Clock3 size={13} /> Edited {new Date(recent.modifiedAt).toLocaleDateString()}</small>
         </button>)}</div> :
         <button className="empty-recent" onClick={() => setCreating(true)}><span className="empty-icon"><Plus size={22} /></span><strong>Your first project starts here</strong><small>Create a video or design project. It stays safely on this computer.</small></button>}
     </section>
-    <footer className="home-footer"><span>OpenFrame 0.12.0</span><span>Free • Open source • Local-first</span></footer>
+    <section className="backup-entry" aria-label="Project backups"><button className="button ghost compact" onClick={() => void loadProject(openProject)}><RotateCcw size={14} /> Open backup</button><span>Choose a project copy ending in <code>.backup-1.ofp</code>, <code>.backup-2.ofp</code>, or <code>.backup-3.ofp</code>.</span></section>
+    <footer className="home-footer"><span>OpenFrame {appVersion}</span><span>Free • Open source • Local-first</span></footer>
     {ecosystem&&<EcosystemCenter onClose={()=>setEcosystem(false)}/>}
     {creating && <NewProjectModal onClose={() => setCreating(false)} onCreate={(project) => { setCreating(false); onOpen(project); }} />}
   </main>;

@@ -198,6 +198,7 @@ export function moveTrack(project: OpenFrameProject, trackId: string, direction:
 }
 
 export function removeTrack(project: OpenFrameProject, trackId: string): OpenFrameProject {
+  if (project.sequence.tracks.some((track) => track.id === trackId && track.locked)) return project;
   if (project.sequence.tracks.length <= 1) return project;
   return touch({ ...project, sequence: { ...project.sequence, tracks: project.sequence.tracks.filter((track) => track.id !== trackId) } });
 }
@@ -355,24 +356,15 @@ function locateItem(project:OpenFrameProject,itemId:string){for(const track of p
 function replaceItems(project:OpenFrameProject,replacements:Map<string,TimelineItem>){return touch({...project,sequence:{...project.sequence,tracks:project.sequence.tracks.map((track)=>({...track,items:track.items.map((item)=>replacements.get(item.id)??item)}))}});}
 function mergeRanges(ranges:Array<[number,number]>){const merged:Array<[number,number]>=[];for(const range of ranges.sort((a,b)=>a[0]-b[0])){const last=merged[merged.length-1];if(last&&range[0]<=last[1])last[1]=Math.max(last[1],range[1]);else merged.push([...range]);}return merged;}
 export function moveItem(project: OpenFrameProject, itemId: string, startUs: number, trackId?: string): OpenFrameProject {
-  let moving: TimelineItem | undefined;
-  const tracks = project.sequence.tracks.map((track) => ({
-    ...track,
-    items: track.items.filter((item) => {
-      if (item.id === itemId) { moving = item; return false; }
-      return true;
-    }),
-  }));
-  if (!moving) return project;
-  const targetId = trackId ?? moving.trackId;
-  const target = tracks.find((track) => track.id === targetId && !track.locked && trackAcceptsAsset(track.kind, moving!.kind));
-  if (!target) return project;
-  target.items = [...target.items, { ...moving, startUs: Math.max(0, startUs), trackId: target.id }];
-  return touch({ ...project, sequence: { ...project.sequence, tracks } });
+  const location = locateItem(project, itemId);
+  if (!location || location.track.locked) return project;
+  const target = trackId === undefined ? location.track : project.sequence.tracks.find((track) => track.id === trackId);
+  if (!target || target.locked || !trackAcceptsAsset(target.kind, location.item.kind)) return project;
+  return moveItems(project, [itemId], itemId, startUs, target.id);
 }
 
 export function deleteItem(project: OpenFrameProject, itemId: string): OpenFrameProject {
-  return touch({ ...project, sequence: { ...project.sequence, tracks: project.sequence.tracks.map((track) => ({ ...track, items: track.items.filter((item) => item.id !== itemId) })) } });
+  return deleteItems(project, [itemId]);
 }
 export function deleteItems(project: OpenFrameProject, itemIds: string[]): OpenFrameProject {
   const selected = new Set(itemIds);

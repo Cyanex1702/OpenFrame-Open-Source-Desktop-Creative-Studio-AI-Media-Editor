@@ -13,6 +13,7 @@ interface HistoryState {
 type Action =
   | { type: "open"; project: OpenFrameProject | null }
   | { type: "commit"; project: OpenFrameProject }
+  | { type: "saved"; snapshot: OpenFrameProject; project: OpenFrameProject }
   | { type: "undo" }
   | { type: "redo" };
 
@@ -22,6 +23,18 @@ function reducer(state: HistoryState, action: Action): HistoryState {
     case "commit": return state.present
       ? { past: [...state.past.slice(-99), state.present], present: action.project, future: [], dirty: true }
       : { ...state, present: action.project };
+    case "saved": {
+      if (state.present?.id !== action.project.id) return state;
+      const updatePath = (project: OpenFrameProject) => ({ ...project, projectPath: action.project.projectPath });
+      return {
+        past: state.past.map(updatePath),
+        future: state.future.map(updatePath),
+        present: state.present === action.snapshot
+          ? { ...updatePath(state.present), modifiedAt: action.project.modifiedAt }
+          : updatePath(state.present),
+        dirty: state.present !== action.snapshot,
+      };
+    }
     case "undo": {
       const previous = state.past.at(-1);
       return previous && state.present ? { past: state.past.slice(0, -1), present: previous, future: [state.present, ...state.future], dirty: true } : state;

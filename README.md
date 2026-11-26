@@ -7,7 +7,7 @@
 **Create locally. Process natively. Keep your media on your machine.**
 
 <p>
-  <img alt="Version" src="https://img.shields.io/badge/version-0.12.0-informational?style=for-the-badge" />
+  <img alt="Version" src="https://img.shields.io/badge/version-0.13.0-informational?style=for-the-badge" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-informational?style=for-the-badge" />
   <img alt="License" src="https://img.shields.io/badge/license-Community%20Non--Commercial%20v1.0-important?style=for-the-badge" />
 </p>

@@ -471,15 +471,90 @@ fn validate_package(package: &PluginPackage) -> AppResult<()> {
                 .get("name")
                 .and_then(serde_json::Value::as_str)
                 .is_some()
-            && template
-                .get("page")
-                .and_then(serde_json::Value::as_object)
-                .is_some();
+            && template.get("page").is_some_and(valid_design_page);
         if !valid {
-            return invalid("Template contribution is missing id, name, or page");
+            return invalid("Template contribution needs an id, name, and valid design page");
         }
     }
     Ok(())
+}
+
+fn valid_design_page(page: &serde_json::Value) -> bool {
+    let named = ["id", "name"].into_iter().all(|key| {
+        page[key]
+            .as_str()
+            .is_some_and(|text| !text.trim().is_empty())
+    });
+    let size = ["width", "height"].into_iter().all(|key| {
+        page[key]
+            .as_u64()
+            .is_some_and(|value| (1..=8192).contains(&value))
+    });
+    named
+        && size
+        && page["backgroundColor"].is_string()
+        && page["gradientAngle"].is_number()
+        && page["objects"]
+            .as_array()
+            .is_some_and(|objects| objects.len() <= 1500 && objects.iter().all(valid_design_object))
+}
+
+fn valid_design_object(object: &serde_json::Value) -> bool {
+    let strings = ["id", "name", "fill", "stroke"]
+        .into_iter()
+        .all(|key| object[key].is_string());
+    let geometry = [
+        "x",
+        "y",
+        "width",
+        "height",
+        "opacity",
+        "rotation",
+        "gradientAngle",
+        "strokeWidth",
+        "cornerRadius",
+    ]
+    .into_iter()
+    .all(|key| object[key].is_number());
+    let typed = matches!(
+        object["type"].as_str(),
+        Some("image" | "text" | "rectangle" | "ellipse" | "star" | "arrow" | "path" | "frame")
+    ) && matches!(
+        object["blendMode"].as_str(),
+        Some("normal" | "multiply" | "screen" | "overlay")
+    );
+    let nested = [
+        ("crop", &["x", "y", "width", "height"][..]),
+        (
+            "adjustments",
+            &[
+                "brightness",
+                "contrast",
+                "exposure",
+                "saturation",
+                "vibrance",
+                "temperature",
+                "tint",
+                "highlights",
+                "shadows",
+                "whites",
+                "blacks",
+                "sharpen",
+            ][..],
+        ),
+        (
+            "filters",
+            &["blur", "grayscale", "sepia", "vignette", "pixelate", "glow"][..],
+        ),
+    ]
+    .into_iter()
+    .all(|(key, fields)| fields.iter().all(|field| object[key][*field].is_number()));
+    strings
+        && geometry
+        && typed
+        && nested
+        && object["visible"].is_boolean()
+        && object["locked"].is_boolean()
 }
 
 fn download_model_file(

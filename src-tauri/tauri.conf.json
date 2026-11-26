@@ -15,12 +15,12 @@
       "title": "OpenFrame — The free, open-source creative studio",
       "width": 1440,
       "height": 900,
-      "minWidth": 1040,
-      "minHeight": 680,
+      "minWidth": 640,
+      "minHeight": 520,
       "resizable": true,
       "fullscreen": false,
       "backgroundColor": "#080a0d",
-      "dragDropEnabled": false
+      "dragDropEnabled": true
     }],
     "security": {
       "csp": "default-src 'self' asset: http://asset.localhost; img-src 'self' asset: http://asset.localhost blob: data:; media-src 'self' asset: http://asset.localhost blob:; style-src 'self' 'unsafe-inline'; font-src 'self'",

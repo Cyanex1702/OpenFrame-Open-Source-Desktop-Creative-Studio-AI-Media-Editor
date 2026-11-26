@@ -26,7 +26,7 @@ export function captionsForTimeline(document: TranscriptDocument, item: Timeline
 }
 
 export function transcriptWords(document?: TranscriptDocument): TranscriptWord[] { return document?.segments.flatMap((segment) => segment.words) ?? []; }
-export function normalizedWord(value: string) { return value.toLocaleLowerCase().replace(/^[^a-z0-9]+|[^a-z0-9]+$/gi, ""); }
+export function normalizedWord(value: string) { return value.toLocaleLowerCase().replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ""); }
 export function isFillerWord(word: TranscriptWord, terms: string[]) { const normalized = normalizedWord(word.text); return terms.some((term) => normalized === normalizedWord(term)); }
 export function stableParametersHash(value: unknown) { const input = JSON.stringify(value); let hash = 0x811c9dc5; for (let index = 0; index < input.length; index += 1) { hash ^= input.charCodeAt(index); hash = Math.imul(hash, 0x01000193); } return (hash >>> 0).toString(16).padStart(8, "0"); }
 

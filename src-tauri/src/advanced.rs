@@ -1,6 +1,7 @@
 use crate::{
     analysis,
     error::{AppError, AppResult},
+    export::{verify_render, RenderArtifact},
     media::{hidden_command, media_binary, probe},
 };
 use serde::Serialize;
@@ -63,6 +64,7 @@ pub async fn generate_proxy(
         ));
     }
     let source = PathBuf::from(path);
+    crate::media::require_selected_media(&app, &source)?;
     let ffmpeg = media_binary(&app, "ffmpeg");
     let directory = app
         .path()
@@ -72,12 +74,14 @@ pub async fn generate_proxy(
     let parameters = format!("resolution={resolution};quality={quality}");
     let (key, fingerprint) = analysis::cache_key(&source, "video-proxy", "1", &parameters)?;
     let target = directory.join(format!("{key}.mp4"));
+    let ffprobe = media_binary(&app, "ffprobe");
     let target_for_worker = target.clone();
     let quality_for_worker = quality.clone();
     let path = tauri::async_runtime::spawn_blocking(move || {
         generate_proxy_file(
             &source,
             &ffmpeg,
+            &ffprobe,
             &target_for_worker,
             resolution,
             &quality_for_worker,
@@ -99,6 +103,7 @@ pub async fn generate_proxy(
 #[tauri::command]
 pub async fn analyze_motion(path: String, app: tauri::AppHandle) -> AppResult<Vec<MotionPoint>> {
     let source = PathBuf::from(path);
+    crate::media::require_selected_media(&app, &source)?;
     let ffmpeg = media_binary(&app, "ffmpeg");
     let ffprobe = media_binary(&app, "ffprobe");
     tauri::async_runtime::spawn_blocking(move || analyze_motion_file(&source, &ffmpeg, &ffprobe))
@@ -109,17 +114,53 @@ pub async fn analyze_motion(path: String, app: tauri::AppHandle) -> AppResult<Ve
 pub async fn transcribe_local(
     path: String,
     model_path: String,
+    language: Option<String>,
+    translate: Option<bool>,
     app: tauri::AppHandle,
 ) -> AppResult<String> {
     let source = PathBuf::from(path);
+    crate::media::require_selected_media(&app, &source)?;
     let model = PathBuf::from(model_path);
     let ffmpeg = media_binary(&app, "ffmpeg");
-    tauri::async_runtime::spawn_blocking(move || transcribe_local_file(&source, &model, &ffmpeg))
-        .await
-        .map_err(|error| AppError::Media(error.to_string()))?
+    let whisper = crate::models::runtime_path(&app)?;
+    let language = language.unwrap_or_else(|| "auto".into());
+    if language != "auto"
+        && !(language.len() == 2 && language.bytes().all(|byte| byte.is_ascii_lowercase()))
+    {
+        return Err(AppError::InvalidInput(
+            "Choose Auto or a two-letter caption language".into(),
+        ));
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        transcribe_local_file(
+            &source,
+            &model,
+            &ffmpeg,
+            &whisper,
+            &language,
+            translate.unwrap_or(false),
+        )
+    })
+    .await
+    .map_err(|error| AppError::Media(error.to_string()))?
 }
 
-fn transcribe_local_file(source: &Path, model: &Path, ffmpeg: &Path) -> AppResult<String> {
+struct TranscriptionScratch<'a>(&'a Path);
+
+impl Drop for TranscriptionScratch<'_> {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(self.0);
+    }
+}
+
+fn transcribe_local_file(
+    source: &Path,
+    model: &Path,
+    ffmpeg: &Path,
+    whisper: &Path,
+    language: &str,
+    translate: bool,
+) -> AppResult<String> {
     if !source.is_file() {
         return Err(AppError::InvalidInput(
             "The source media file does not exist".into(),
@@ -130,33 +171,39 @@ fn transcribe_local_file(source: &Path, model: &Path, ffmpeg: &Path) -> AppResul
             "The transcription model file does not exist".into(),
         ));
     }
+    if !whisper.is_file() {
+        return Err(AppError::InvalidInput(
+            "Install the local Whisper runtime in Models first".into(),
+        ));
+    }
     let directory = std::env::temp_dir().join(format!("openframe-transcribe-{}", Uuid::new_v4()));
     fs::create_dir_all(&directory)?;
+    let _cleanup = TranscriptionScratch(&directory);
     let wav = directory.join("speech.wav");
     let output_base = directory.join("captions");
     let extract = hidden_command(ffmpeg)
-        .args(["-y", "-i"])
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-nostats",
+            "-y",
+            "-protocol_whitelist",
+            "file,crypto,data",
+            "-i",
+        ])
         .arg(source)
         .args(["-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
         .arg(&wav)
         .output()
-        .map_err(|_| AppError::MissingFfmpeg)?;
-    if let Err(error) = check(extract) {
-        let _ = fs::remove_dir_all(&directory);
-        return Err(error);
+        .map_err(|error| AppError::Media(format!("Could not start FFmpeg: {error}")))?;
+    check(extract)?;
+    let mut command = hidden_command(whisper);
+    command.args(["-l", language]);
+    if translate {
+        command.arg("-tr");
     }
-
-    let parent = model.parent().unwrap_or_else(|| Path::new("."));
-    let whisper = ["whisper-cli", "main"]
-        .iter()
-        .map(|name| parent.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
-        .find(|path| path.is_file())
-        .ok_or_else(|| {
-            AppError::InvalidInput(
-                "Place whisper-cli.exe (or main.exe) beside the selected local model".into(),
-            )
-        })?;
-    let output = hidden_command(&whisper)
+    let output = command
         .arg("-m")
         .arg(model)
         .arg("-f")
@@ -174,18 +221,17 @@ fn transcribe_local_file(source: &Path, model: &Path, ffmpeg: &Path) -> AppResul
             ))
         })
     });
-    let _ = fs::remove_dir_all(&directory);
     result
 }
 fn detect_capabilities(ffmpeg: &Path) -> AppResult<MediaCapabilities> {
     let filters_output = hidden_command(ffmpeg)
         .args(["-hide_banner", "-filters"])
         .output()
-        .map_err(|_| AppError::MissingFfmpeg)?;
+        .map_err(|error| AppError::Media(format!("Could not start FFmpeg: {error}")))?;
     let encoders_output = hidden_command(ffmpeg)
         .args(["-hide_banner", "-encoders"])
         .output()
-        .map_err(|_| AppError::MissingFfmpeg)?;
+        .map_err(|error| AppError::Media(format!("Could not start FFmpeg: {error}")))?;
     let filters_text = String::from_utf8_lossy(&filters_output.stdout);
     let encoders_text = String::from_utf8_lossy(&encoders_output.stdout);
     let filters = [
@@ -219,6 +265,7 @@ fn detect_capabilities(ffmpeg: &Path) -> AppResult<MediaCapabilities> {
 fn generate_proxy_file(
     source: &Path,
     ffmpeg: &Path,
+    ffprobe: &Path,
     target: &Path,
     resolution: u32,
     quality: &str,
@@ -228,7 +275,7 @@ fn generate_proxy_file(
             "The source media file does not exist".into(),
         ));
     }
-    if target.is_file() && fs::metadata(target)?.len() > 1024 {
+    if target.is_file() && verify_render(target, ffprobe).is_ok() {
         return Ok(target.to_string_lossy().into_owned());
     }
     if let Some(parent) = target.parent() {
@@ -240,8 +287,18 @@ fn generate_proxy_file(
         _ => "28",
     };
     let scale = format!("scale=w='min({resolution},iw)':h=-2");
+    let partial = RenderArtifact(target.with_extension(format!("{}.tmp.mp4", Uuid::new_v4())));
     let output = hidden_command(ffmpeg)
-        .args(["-y", "-i"])
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-nostats",
+            "-y",
+            "-protocol_whitelist",
+            "file,crypto,data",
+            "-i",
+        ])
         .arg(source)
         .args([
             "-vf",
@@ -261,10 +318,12 @@ fn generate_proxy_file(
             "-movflags",
             "+faststart",
         ])
-        .arg(target)
+        .arg(&partial.0)
         .output()
-        .map_err(|_| AppError::MissingFfmpeg)?;
+        .map_err(|error| AppError::Media(format!("Could not start FFmpeg: {error}")))?;
     check(output)?;
+    verify_render(&partial.0, ffprobe)?;
+    fs::rename(&partial.0, target)?;
     Ok(target.to_string_lossy().into_owned())
 }
 
@@ -273,62 +332,113 @@ fn analyze_motion_file(
     ffmpeg: &Path,
     ffprobe: &Path,
 ) -> AppResult<Vec<MotionPoint>> {
-    let info = probe(source, ffprobe)?;
-    let width = info.width.unwrap_or(1) as f32;
-    let height = info.height.unwrap_or(1) as f32;
+    if probe(source, ffprobe)?.kind != "video" {
+        return Err(AppError::InvalidInput(
+            "Choose a video for motion tracking".into(),
+        ));
+    }
+    const WIDTH: usize = 120;
+    const HEIGHT: usize = 68;
+    const RADIUS: usize = 6;
+    const FPS: i64 = 5;
     let output = hidden_command(ffmpeg)
-        .args(["-hide_banner", "-i"])
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-nostats",
+            "-protocol_whitelist",
+            "file,crypto,data",
+            "-i",
+        ])
         .arg(source)
         .args([
+            "-map",
+            "0:V:0",
             "-vf",
-            "fps=5,cropdetect=limit=0.05:round=2:reset=1",
+            "fps=5,scale=120:68,format=gray",
+            "-frames:v",
+            "1500",
             "-an",
+            "-c:v",
+            "rawvideo",
+            "-threads",
+            "1",
             "-f",
-            "null",
-            "-",
+            "rawvideo",
+            "pipe:1",
         ])
         .output()
-        .map_err(|_| AppError::MissingFfmpeg)?;
-    let logs = String::from_utf8_lossy(&output.stderr);
-    let mut points = Vec::new();
-    for line in logs.lines().filter(|line| line.contains("crop=")) {
-        let Some(crop) = line
-            .split("crop=")
-            .nth(1)
-            .and_then(|part| part.split_whitespace().next())
-        else {
-            continue;
-        };
-        let values = crop
-            .split(':')
-            .filter_map(|value| value.parse::<f32>().ok())
-            .collect::<Vec<_>>();
-        if values.len() != 4 {
-            continue;
-        }
-        let time = line
-            .split("t:")
-            .nth(1)
-            .or_else(|| line.split("pts_time:").nth(1))
-            .and_then(|part| part.split_whitespace().next())
-            .and_then(|value| value.parse::<f64>().ok())
-            .unwrap_or(points.len() as f64 / 5.0);
-        let x = (values[2] + values[0] / 2.0) / width;
-        let y = (values[3] + values[1] / 2.0) / height;
-        points.push(MotionPoint {
-            time_us: (time * 1_000_000.0).round() as i64,
-            x: x.clamp(0.0, 1.0),
-            y: y.clamp(0.0, 1.0),
-            confidence: 0.7,
-        });
+        .map_err(|error| AppError::Media(format!("Could not start FFmpeg: {error}")))?;
+    if !output.status.success() {
+        check(output)?;
+        unreachable!();
     }
-    if points.is_empty() {
-        points.push(MotionPoint {
-            time_us: 0,
-            x: 0.5,
-            y: 0.5,
-            confidence: 0.25,
-        });
+    let mut frames = output.stdout.chunks_exact(WIDTH * HEIGHT);
+    let first = frames
+        .next()
+        .ok_or_else(|| AppError::Media("No frames were available for tracking".into()))?;
+    let patch = |frame: &[u8], x: usize, y: usize| {
+        (y - RADIUS..=y + RADIUS)
+            .flat_map(|row| {
+                frame[row * WIDTH + x - RADIUS..=row * WIDTH + x + RADIUS]
+                    .iter()
+                    .copied()
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut x = WIDTH / 2;
+    let mut y = HEIGHT / 2;
+    let mut texture = 0.0f32;
+    for cy in (HEIGHT / 4..HEIGHT * 3 / 4).step_by(4) {
+        for cx in (WIDTH / 4..WIDTH * 3 / 4).step_by(4) {
+            let values = patch(first, cx, cy);
+            let mean = values.iter().map(|value| *value as f32).sum::<f32>() / values.len() as f32;
+            let variance = values
+                .iter()
+                .map(|value| (*value as f32 - mean).powi(2))
+                .sum::<f32>()
+                / values.len() as f32;
+            if variance > texture {
+                texture = variance;
+                (x, y) = (cx, cy);
+            }
+        }
+    }
+    let template = patch(first, x, y);
+    let texture_score = (texture.sqrt() / 20.0).clamp(0.0, 1.0);
+    let point = |index: i64, x: usize, y: usize, confidence: f32| MotionPoint {
+        time_us: index * 1_000_000 / FPS,
+        x: x as f32 / WIDTH as f32,
+        y: y as f32 / HEIGHT as f32,
+        confidence,
+    };
+    let mut points = vec![point(0, x, y, texture_score)];
+    for (index, frame) in frames.enumerate() {
+        let mut best = (u32::MAX, x, y);
+        for cy in y.saturating_sub(9).max(RADIUS)..=(y + 9).min(HEIGHT - RADIUS - 1) {
+            for cx in x.saturating_sub(12).max(RADIUS)..=(x + 12).min(WIDTH - RADIUS - 1) {
+                let mut error = 0u32;
+                for (offset, value) in template.iter().enumerate() {
+                    let row = cy - RADIUS + offset / (2 * RADIUS + 1);
+                    let column = cx - RADIUS + offset % (2 * RADIUS + 1);
+                    error += u32::from(value.abs_diff(frame[row * WIDTH + column]));
+                }
+                if error < best.0
+                    || (error == best.0
+                        && cx.abs_diff(x) + cy.abs_diff(y)
+                            < best.1.abs_diff(x) + best.2.abs_diff(y))
+                {
+                    best = (error, cx, cy);
+                }
+            }
+        }
+        let similarity = 1.0 - best.0 as f32 / (template.len() as f32 * 255.0);
+        let confidence = similarity.powi(4) * texture_score;
+        if confidence >= 0.2 {
+            (x, y) = (best.1, best.2);
+        }
+        points.push(point(index as i64 + 1, x, y, confidence));
     }
     Ok(points)
 }
@@ -338,15 +448,7 @@ fn check(output: std::process::Output) -> AppResult<()> {
         Ok(())
     } else {
         Err(AppError::Media(
-            String::from_utf8_lossy(&output.stderr)
-                .lines()
-                .rev()
-                .take(8)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join("\n"),
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         ))
     }
 }
@@ -401,8 +503,15 @@ mod tests {
         assert!(status.success());
         let original = fs::metadata(&source).unwrap().len();
         let target = directory.join("proxy.mp4");
-        let proxy =
-            generate_proxy_file(&source, &vendor("ffmpeg"), &target, 540, "balanced").unwrap();
+        let proxy = generate_proxy_file(
+            &source,
+            &vendor("ffmpeg"),
+            &vendor("ffprobe"),
+            &target,
+            540,
+            "balanced",
+        )
+        .unwrap();
         assert!(Path::new(&proxy).is_file());
         assert_eq!(fs::metadata(&source).unwrap().len(), original);
         let points = analyze_motion_file(&source, &vendor("ffmpeg"), &vendor("ffprobe")).unwrap();

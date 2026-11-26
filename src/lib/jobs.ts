@@ -17,6 +17,7 @@ export interface BackgroundJob {
 }
 
 export interface BackgroundTaskContext {
+  id: string;
   signal: AbortSignal;
   report: (progress?: number, detail?: string) => void;
 }
@@ -35,6 +36,19 @@ const controllers = new Map<string, AbortController>();
 const runners = new Map<string, StoredTask>();
 const promises = new Map<string, Promise<unknown>>();
 let jobs: BackgroundJob[] = [];
+let activeTasks = 0;
+const waiting: Array<() => void> = [];
+
+async function acquireSlot() {
+  if (activeTasks < 2) { activeTasks++; return; }
+  await new Promise<void>((resolve) => waiting.push(resolve));
+}
+
+function releaseSlot() {
+  const next = waiting.shift();
+  if (next) next();
+  else activeTasks--;
+}
 
 function emit() { for (const listener of listeners) listener(); }
 function update(id: string, patch: Partial<BackgroundJob>) {
@@ -62,9 +76,12 @@ export function runBackgroundTask<T>(task: BackgroundTask<T>): Promise<T> {
   emit();
 
   const promise = Promise.resolve().then(async () => {
-    update(id, { state: "running", startedAt: Date.now() });
+    await acquireSlot();
     try {
+      controller.signal.throwIfAborted();
+      update(id, { state: "running", startedAt: Date.now() });
       const value = await task.run({
+        id,
         signal: controller.signal,
         report: (progress, detail) => update(id, {
           progress: progress === undefined ? undefined : Math.max(0, Math.min(1, progress)),
@@ -79,6 +96,7 @@ export function runBackgroundTask<T>(task: BackgroundTask<T>): Promise<T> {
       update(id, { state: cancelled ? "cancelled" : "failed", finishedAt: Date.now(), error: cancelled ? undefined : errorMessage(error), detail: cancelled ? "Cancelled" : undefined });
       throw error;
     } finally {
+      releaseSlot();
       controllers.delete(id);
       promises.delete(id);
     }

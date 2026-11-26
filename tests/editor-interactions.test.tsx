@@ -89,7 +89,7 @@ describe("editor interactions", () => {
     expect(screen.getByRole("button", { name: /save as/i })).toBeTruthy();
 
     await user.click(screen.getByRole("button", { name: "View" }));
-    const zoom = screen.getByRole("slider", { name: "" }) as HTMLInputElement;
+    const zoom = screen.getByRole("slider", { name: "Timeline zoom" }) as HTMLInputElement;
     expect(zoom.value).toBe("1");
     await user.click(screen.getByRole("button", { name: /zoom in/i }));
     expect(zoom.value).toBe("1.25");

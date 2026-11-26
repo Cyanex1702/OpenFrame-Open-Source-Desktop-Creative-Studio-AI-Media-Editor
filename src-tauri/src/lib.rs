@@ -53,6 +53,7 @@ pub fn run() {
             media::save_voice_recording,
             media::analyze_audio,
             media::detect_silences,
+            export::cancel_job,
             export::export_project,
             export::export_project_with_plugin,
         ])

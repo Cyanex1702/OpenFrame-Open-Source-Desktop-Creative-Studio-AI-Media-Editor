@@ -4,20 +4,183 @@ use crate::{
     plugins::{resolve_exporter, ExporterContribution},
     project::{Caption, EffectInstance, Keyframe, MediaAsset, Project, TimelineItem},
 };
-use std::path::Path;
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+pub(crate) struct RenderArtifact(pub PathBuf);
+
+impl Drop for RenderArtifact {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+struct FilterWorkspace(PathBuf);
+
+impl Drop for FilterWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+use std::{
+    io::{BufRead, BufReader},
+    process::{Child, Command, Output, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+    },
+};
+
+type JobList = Mutex<HashMap<Uuid, Arc<RenderJob>>>;
+static RENDER_JOBS: OnceLock<JobList> = OnceLock::new();
+
+struct RenderJob {
+    child: Mutex<Option<Child>>,
+    cancelled: AtomicBool,
+    progress: Option<tauri::ipc::Channel<f64>>,
+}
+
+struct RegisteredRender {
+    id: Uuid,
+    job: Arc<RenderJob>,
+}
+
+impl RegisteredRender {
+    fn start(id: Option<String>, progress: Option<tauri::ipc::Channel<f64>>) -> AppResult<Self> {
+        let id = match id {
+            Some(id) => Uuid::parse_str(&id)
+                .map_err(|_| AppError::InvalidInput("Invalid export job ID".into()))?,
+            None => Uuid::new_v4(),
+        };
+        let mut jobs = RENDER_JOBS.get_or_init(Default::default).lock().unwrap();
+        if jobs.len() >= 2 || jobs.contains_key(&id) {
+            return Err(AppError::Media(
+                "Two exports are already active or this job is already running".into(),
+            ));
+        }
+        let job = Arc::new(RenderJob {
+            child: Mutex::new(None),
+            cancelled: AtomicBool::new(false),
+            progress,
+        });
+        jobs.insert(id, Arc::clone(&job));
+        Ok(Self { id, job })
+    }
+}
+
+impl Drop for RegisteredRender {
+    fn drop(&mut self) {
+        RENDER_JOBS.get().unwrap().lock().unwrap().remove(&self.id);
+    }
+}
+
+#[tauri::command]
+pub fn cancel_job(id: String) -> AppResult<bool> {
+    let id =
+        Uuid::parse_str(&id).map_err(|_| AppError::InvalidInput("Invalid export job ID".into()))?;
+    let job = RENDER_JOBS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .get(&id)
+        .cloned();
+    let Some(job) = job else {
+        return Ok(false);
+    };
+    job.cancelled.store(true, Ordering::Release);
+    if let Some(child) = job.child.lock().unwrap().as_mut() {
+        match child.kill() {
+            Ok(()) => (),
+            Err(_) if child.try_wait()?.is_some() => (),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(true)
+}
+
+fn check_cancelled(job: Option<&RenderJob>) -> AppResult<()> {
+    if job.is_some_and(|job| job.cancelled.load(Ordering::Acquire)) {
+        return Err(AppError::Media("Export cancelled".into()));
+    }
+    Ok(())
+}
+
+fn run_ffmpeg(
+    mut command: Command,
+    workspace: &Path,
+    duration: f64,
+    job: Option<&RenderJob>,
+) -> AppResult<Output> {
+    let spawn_error = |error| AppError::Media(format!("Could not start FFmpeg: {error}"));
+    let Some(job) = job else {
+        return command.output().map_err(spawn_error);
+    };
+    let log = workspace.join("ffmpeg.log");
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(fs::File::create(&log)?);
+    let stdout = {
+        let mut slot = job.child.lock().unwrap();
+        check_cancelled(Some(job))?;
+        let mut child = command.spawn().map_err(spawn_error)?;
+        let stdout = child.stdout.take().expect("stdout was piped");
+        *slot = Some(child);
+        stdout
+    };
+    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        if let Some(micros) = line
+            .strip_prefix("out_time_us=")
+            .and_then(|value| value.parse::<f64>().ok())
+        {
+            if let Some(channel) = &job.progress {
+                let _ = channel.send((micros / (duration * 1_000_000.0)).clamp(0.0, 0.99));
+            }
+        }
+    }
+    let status = job
+        .child
+        .lock()
+        .unwrap()
+        .take()
+        .expect("job owns child")
+        .wait()?;
+    check_cancelled(Some(job))?;
+    Ok(Output {
+        status,
+        stdout: Vec::new(),
+        stderr: fs::read(log)?,
+    })
+}
 
 #[tauri::command]
 pub async fn export_project(
     project: Project,
     output_path: String,
+    job_id: Option<String>,
+    progress: tauri::ipc::Channel<f64>,
     app: tauri::AppHandle,
 ) -> AppResult<String> {
     project.validate()?;
+    authorize_export(&project, &output_path, &app)?;
     let returned_path = output_path.clone();
     let ffmpeg = media_binary(&app, "ffmpeg");
     let ffprobe = media_binary(&app, "ffprobe");
+    let job = RegisteredRender::start(job_id, Some(progress))?;
     tauri::async_runtime::spawn_blocking(move || {
-        export(&project, Path::new(&output_path), &ffmpeg, &ffprobe, None)
+        export(
+            &project,
+            Path::new(&output_path),
+            &ffmpeg,
+            &ffprobe,
+            None,
+            Some(&job.job),
+        )
     })
     .await
     .map_err(|error| AppError::Media(error.to_string()))??;
@@ -28,15 +191,19 @@ pub async fn export_project(
 pub async fn export_project_with_plugin(
     project: Project,
     output_path: String,
+    job_id: Option<String>,
+    progress: tauri::ipc::Channel<f64>,
     plugin_id: String,
     exporter_id: String,
     app: tauri::AppHandle,
 ) -> AppResult<String> {
     project.validate()?;
+    authorize_export(&project, &output_path, &app)?;
     let preset = resolve_exporter(&app, &plugin_id, &exporter_id)?;
     let returned_path = output_path.clone();
     let ffmpeg = media_binary(&app, "ffmpeg");
     let ffprobe = media_binary(&app, "ffprobe");
+    let job = RegisteredRender::start(job_id, Some(progress))?;
     tauri::async_runtime::spawn_blocking(move || {
         export(
             &project,
@@ -44,12 +211,40 @@ pub async fn export_project_with_plugin(
             &ffmpeg,
             &ffprobe,
             Some(&preset),
+            Some(&job.job),
         )
     })
     .await
     .map_err(|error| AppError::Media(error.to_string()))??;
     Ok(returned_path)
 }
+fn authorize_export(project: &Project, output: &str, app: &tauri::AppHandle) -> AppResult<()> {
+    use crate::media::require_selected_media;
+    require_selected_media(app, Path::new(output))?;
+    for item in project
+        .sequence
+        .tracks
+        .iter()
+        .flat_map(|track| &track.items)
+    {
+        if let Some(asset) = project
+            .assets
+            .iter()
+            .find(|asset| asset.id == item.asset_id)
+        {
+            require_selected_media(app, Path::new(&asset.path))?;
+        }
+        if let Some(lut) = item
+            .lut_path
+            .as_deref()
+            .filter(|_| item.lut_intensity > 0.0)
+        {
+            require_selected_media(app, Path::new(lut))?;
+        }
+    }
+    Ok(())
+}
+
 struct Source<'a> {
     item: &'a TimelineItem,
     asset: &'a MediaAsset,
@@ -73,7 +268,9 @@ fn export(
     ffmpeg: &Path,
     ffprobe: &Path,
     preset: Option<&ExporterContribution>,
+    job: Option<&RenderJob>,
 ) -> AppResult<()> {
+    check_cancelled(job)?;
     if output
         .extension()
         .and_then(|value| value.to_str())
@@ -100,8 +297,8 @@ fn export(
         ));
     }
     let context = RenderContext {
-        width: project.sequence.width,
-        height: project.sequence.height,
+        width: project.sequence.width.next_multiple_of(2),
+        height: project.sequence.height.next_multiple_of(2),
         fps,
         duration: duration_us as f64 / 1_000_000.0,
     };
@@ -111,6 +308,7 @@ fn export(
         .iter()
         .any(|track| track.solo && !track.muted && track.kind != "graphic");
     let mut sources = Vec::new();
+    let mut audio_cache = HashMap::new();
     for track in project
         .sequence
         .tracks
@@ -129,8 +327,7 @@ fn export(
                 .ok_or_else(|| {
                     AppError::InvalidInput(format!("Missing asset for {}", item.name))
                 })?;
-            let has_audio =
-                asset.kind != "image" && probe(Path::new(&asset.path), ffprobe)?.has_audio;
+            let has_audio = cached_audio(asset, ffprobe, &mut audio_cache)?;
             sources.push(Source {
                 item,
                 asset,
@@ -162,7 +359,7 @@ fn export(
                 .ok_or_else(|| {
                     AppError::InvalidInput(format!("Missing asset for {}", item.name))
                 })?;
-            let has_audio = probe(Path::new(&asset.path), ffprobe)?.has_audio;
+            let has_audio = cached_audio(asset, ffprobe, &mut audio_cache)?;
             sources.push(Source {
                 item,
                 asset,
@@ -175,22 +372,136 @@ fn export(
         }
     }
 
-    let filter = compositor_filter(&sources, &context, &project.sequence.captions);
+    let workspace =
+        FilterWorkspace(std::env::temp_dir().join(format!("openframe-render-{}", Uuid::new_v4())));
+    fs::create_dir(&workspace.0)?;
+    let mut unique_inputs = Vec::new();
+    let mut input_indices = HashMap::new();
+    for source in &mut sources {
+        check_cancelled(job)?;
+        let path = local_media_path(Path::new(&source.asset.path))?;
+        source.input = *input_indices.entry(path.clone()).or_insert_with(|| {
+            let index = unique_inputs.len();
+            unique_inputs.push((path, source.asset.kind.as_str()));
+            index
+        });
+    }
+    if cfg!(windows)
+        && unique_inputs
+            .iter()
+            .map(|(path, _)| path.to_string_lossy().encode_utf16().count() + 80)
+            .sum::<usize>()
+            > 25_000
+    {
+        for (index, (path, _)) in unique_inputs.iter_mut().enumerate() {
+            let suffix = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .filter(|ext| ext.len() <= 10 && ext.bytes().all(|ch| ch.is_ascii_alphanumeric()));
+            let name = suffix.map_or_else(
+                || format!("source-{index}"),
+                |ext| format!("source-{index}.{ext}"),
+            );
+            let staged = workspace.0.join(&name);
+            if fs::hard_link(&path, &staged).is_err() {
+                fs::copy(&path, &staged)?;
+            }
+            *path = PathBuf::from(name);
+        }
+    }
+    let mut lut_files = HashMap::new();
+    for source in &sources {
+        if let Some(path) = source
+            .item
+            .lut_path
+            .as_deref()
+            .filter(|_| source.item.lut_intensity > 0.0)
+        {
+            if !lut_files.contains_key(path) {
+                let original = local_media_path(Path::new(path))?;
+                let extension = original
+                    .extension()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if !matches!(extension.as_str(), "cube" | "3dl" | "dat" | "m3d" | "csp") {
+                    return Err(AppError::InvalidInput(
+                        "Unsupported LUT file extension".into(),
+                    ));
+                }
+                let filename = format!("lut-{}.{extension}", lut_files.len());
+                fs::copy(original, workspace.0.join(&filename))?;
+                lut_files.insert(path, filename);
+            }
+        }
+    }
+    let mut caption_graph = Vec::new();
+    for caption in &project.sequence.captions {
+        if caption.style.display_mode == "word" && !caption.words.is_empty() {
+            for word in &caption.words {
+                let name = format!("caption-{}.txt", caption_graph.len());
+                fs::write(workspace.0.join(&name), &word.text)?;
+                caption_graph.push(caption_drawtext(
+                    caption,
+                    &name,
+                    word.start_us,
+                    word.end_us,
+                    &caption.style.word_highlight_color,
+                ));
+            }
+        } else {
+            let name = format!("caption-{}.txt", caption_graph.len());
+            fs::write(workspace.0.join(&name), &caption.text)?;
+            caption_graph.push(caption_drawtext(
+                caption,
+                &name,
+                caption.start_us,
+                caption.end_us,
+                &caption.style.color,
+            ));
+        }
+    }
+    fs::write(
+        workspace.0.join("graph.txt"),
+        compositor_filter(&sources, &context, caption_graph, &lut_files),
+    )?;
+    let output = std::path::absolute(output)?;
+    let partial = RenderArtifact(output.with_extension(format!("{}.partial.mp4", Uuid::new_v4())));
+    let ffmpeg = if ffmpeg.is_file() {
+        fs::canonicalize(ffmpeg)?
+    } else {
+        ffmpeg.to_owned()
+    };
     let crf = preset.map(|value| value.crf).unwrap_or(18);
     let audio_bitrate = preset.map(|value| value.audio_bitrate_kbps).unwrap_or(192);
 
     let run = |encoder: &str| {
-        let mut command = hidden_command(ffmpeg);
-        command.arg("-y");
-        for source in &sources {
-            if source.asset.kind == "image" {
-                command.args(["-loop", "1", "-framerate", &format!("{fps:.6}")]);
+        let mut command = hidden_command(&ffmpeg);
+        command.current_dir(&workspace.0).args([
+            "-y",
+            "-hide_banner",
+            "-v",
+            "error",
+            "-nostats",
+            "-filter_complex_threads",
+            "2",
+        ]);
+        for (path, kind) in &unique_inputs {
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
+            {
+                command.args(["-ignore_loop", "0"]);
+            } else if *kind == "image" {
+                command.args(["-framerate", &format!("{fps:.6}")]);
             }
-            command.arg("-i").arg(Path::new(&source.asset.path));
+            command
+                .args(["-protocol_whitelist", "file,crypto,data", "-i"])
+                .arg(path);
         }
         command.args([
-            "-filter_complex",
-            &filter,
+            "-/filter_complex",
+            "graph.txt",
             "-map",
             "[v]",
             "-map",
@@ -220,9 +531,11 @@ fn export(
                 "-movflags",
                 "+faststart",
             ])
-            .arg(output)
-            .output()
-            .map_err(|_| AppError::MissingFfmpeg)
+            .arg(&partial.0);
+        if job.is_some() {
+            command.args(["-nostdin", "-progress", "pipe:1"]);
+        }
+        run_ffmpeg(command, &workspace.0, context.duration, job)
     };
     let requested = if project.settings.hardware_encoder == "software" {
         "libx264"
@@ -230,28 +543,126 @@ fn export(
         project.settings.hardware_encoder.as_str()
     };
     let first = run(requested)?;
-    if first.status.success() {
-        Ok(())
-    } else if requested != "libx264" {
-        check_ffmpeg(run("libx264")?)
+    let finished = if !first.status.success() && requested != "libx264" {
+        run("libx264")?
     } else {
-        check_ffmpeg(first)
+        first
+    };
+    if !finished.status.success() {
+        let log_path = output.with_extension(format!("{}.ffmpeg.log", Uuid::new_v4()));
+        let log_result = fs::write(&log_path, &finished.stderr);
+        let error = check_ffmpeg(finished).unwrap_err();
+        return match log_result {
+            Ok(()) => Err(AppError::Media(format!(
+                "{error}\nFull FFmpeg log: {}",
+                log_path.display()
+            ))),
+            Err(_) => Err(error),
+        };
     }
+    verify_render(&partial.0, ffprobe)?;
+    check_cancelled(job)?;
+    fs::rename(&partial.0, output)?;
+    Ok(())
+}
+
+pub(crate) fn verify_render(path: &Path, ffprobe: &Path) -> AppResult<()> {
+    let media = probe(path, ffprobe)?;
+    if media.kind != "video" || media.duration_us <= 0 {
+        return Err(AppError::Media(
+            "The rendered file has no playable video".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn local_media_path(path: &Path) -> AppResult<PathBuf> {
+    if !crate::media::local_path(path) || !path.is_file() {
+        return Err(AppError::InvalidInput(format!(
+            "Local file not found: {}",
+            path.display()
+        )));
+    }
+    Ok(std::path::absolute(path)?)
+}
+
+fn cached_audio<'a>(
+    asset: &'a MediaAsset,
+    ffprobe: &Path,
+    cache: &mut HashMap<&'a str, bool>,
+) -> AppResult<bool> {
+    if asset.kind == "image" {
+        return Ok(false);
+    }
+    if let Some(value) = cache.get(asset.path.as_str()) {
+        return Ok(*value);
+    }
+    let audio = probe(&local_media_path(Path::new(&asset.path))?, ffprobe)?.has_audio;
+    cache.insert(&asset.path, audio);
+    Ok(audio)
+}
+
+fn stream_labels(
+    sources: &[Source<'_>],
+    parts: &mut Vec<String>,
+    visual: bool,
+) -> HashMap<usize, String> {
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    let stream = if visual { "V" } else { "a" };
+    let filter = if visual { "split" } else { "asplit" };
+    for (index, source) in sources.iter().enumerate() {
+        if (visual && source.visual)
+            || (!visual && source.audio_enabled && source.item.freeze_frame_us.is_none())
+        {
+            groups.entry(source.input).or_default().push(index);
+        }
+    }
+    let mut labels = HashMap::new();
+    for (input, indices) in groups {
+        if indices.len() == 1 {
+            labels.insert(indices[0], format!("{input}:{stream}:0"));
+        } else {
+            let mut outputs = String::new();
+            for index in &indices {
+                let label = format!("{stream}src{index}");
+                outputs.push_str(&format!("[{label}]"));
+                labels.insert(*index, label);
+            }
+            parts.push(format!(
+                "[{input}:{stream}:0]{filter}={}{outputs}",
+                indices.len()
+            ));
+        }
+    }
+    labels
 }
 
 fn compositor_filter(
     sources: &[Source<'_>],
     context: &RenderContext,
-    captions: &[Caption],
+    caption_graph: Vec<String>,
+    lut_files: &HashMap<&str, String>,
 ) -> String {
     let mut parts = vec![format!(
         "color=c=black:s={}x{}:r={:0.6}:d={:0.6},format=rgba[base]",
         context.width, context.height, context.fps, context.duration
     )];
+    let visual_labels = stream_labels(sources, &mut parts, true);
+    let audio_inputs = stream_labels(sources, &mut parts, false);
     let mut previous = "base".to_owned();
-    for (visual_index, source) in sources.iter().filter(|source| source.visual).enumerate() {
+    for (visual_index, source) in sources
+        .iter()
+        .enumerate()
+        .filter(|(_, source)| source.visual)
+    {
         let foreground = format!("fg{visual_index}");
-        parts.push(video_chain(source, context, &foreground));
+        parts.push(video_chain(
+            source,
+            context,
+            &visual_labels[&visual_index],
+            &foreground,
+            lut_files,
+        ));
         let composed = format!("comp{visual_index}");
         let x = overlay_x(source.item, context);
         let local_time = format!("(t-{:.6})", source.item.start_us as f64 / 1_000_000.0);
@@ -286,7 +697,7 @@ fn compositor_filter(
         previous = composed;
     }
     let mut final_filters = vec![format!("fps={:.6}", context.fps)];
-    final_filters.extend(captions.iter().flat_map(caption_filters));
+    final_filters.extend(caption_graph);
     final_filters.push("format=yuv420p".into());
     parts.push(format!("[{previous}]{}[v]", final_filters.join(",")));
 
@@ -297,7 +708,7 @@ fn compositor_filter(
         .filter(|(_, source)| source.audio_enabled && source.item.freeze_frame_us.is_none())
     {
         let label = format!("aud{index}");
-        parts.push(audio_chain(source, &label));
+        parts.push(audio_chain(source, &audio_inputs[&index], &label));
         audio_labels.push(label);
     }
     if audio_labels.is_empty() {
@@ -319,12 +730,31 @@ fn compositor_filter(
     parts.join(";")
 }
 
-fn video_chain(source: &Source<'_>, context: &RenderContext, output: &str) -> String {
+fn video_chain(
+    source: &Source<'_>,
+    context: &RenderContext,
+    input: &str,
+    output: &str,
+    lut_files: &HashMap<&str, String>,
+) -> String {
     let item = source.item;
     let duration = item.duration_us as f64 / 1_000_000.0;
     let start = item.start_us as f64 / 1_000_000.0;
     let mut filters = Vec::new();
     if source.asset.kind == "image" {
+        filters.push("format=rgba".into());
+        if source.asset.width.unwrap_or(0) > 8192 || source.asset.height.unwrap_or(0) > 8192 {
+            filters.push(format!(
+                "scale={}:{}:force_original_aspect_ratio=decrease",
+                context.width, context.height
+            ));
+        }
+        if !Path::new(&source.asset.path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
+        {
+            filters.push("loop=loop=-1:size=1:start=0".into());
+        }
         filters.push(format!("trim=duration={duration:0.6}"));
         filters.push("setpts=PTS-STARTPTS".into());
     } else if let Some(freeze) = item.freeze_frame_us {
@@ -383,13 +813,24 @@ fn video_chain(source: &Source<'_>, context: &RenderContext, output: &str) -> St
         "scale={}:{}:force_original_aspect_ratio=decrease,setsar=1",
         context.width, context.height
     ));
-    filters.push(format!("scale=w='iw*{scale}':h='ih*{scale}':eval=frame"));
-    filters.push(format!(
-        "rotate='({rotation})*PI/180':c=none:ow=rotw(iw):oh=roth(ih)"
-    ));
-    filters.push(format!(
-        "eq=brightness='{brightness}':contrast='{contrast}':saturation='{saturation}':eval=frame"
-    ));
+    if item.scale != 1.0 || !item.keyframes.is_empty() {
+        let eval = if !item.keyframes.is_empty() {
+            "frame"
+        } else {
+            "init"
+        };
+        filters.push(format!("scale=w='iw*{scale}':h='ih*{scale}':eval={eval}"));
+    }
+    if item.rotation != 0.0 || !item.keyframes.is_empty() {
+        filters.push(format!(
+            "rotate='({rotation})*PI/180':c=none:ow=rotw(iw):oh=roth(ih)"
+        ));
+    }
+    let dynamic_eq = !item.keyframes.is_empty();
+    if dynamic_eq || item.brightness != 0.0 || item.contrast != 1.0 || item.saturation != 1.0 {
+        let eval = if dynamic_eq { "frame" } else { "init" };
+        filters.push(format!("eq=brightness='{brightness}':contrast='{contrast}':saturation='{saturation}':eval={eval}"));
+    }
     for effect in &item.effects {
         if effect.enabled {
             filters.push(effect_filter(effect));
@@ -436,7 +877,16 @@ fn video_chain(source: &Source<'_>, context: &RenderContext, output: &str) -> St
         .as_deref()
         .filter(|_| item.lut_intensity > 0.0)
     {
-        filters.push(format!("lut3d=file='{}'", filter_path(path)));
+        if let Some(file) = lut_files.get(path) {
+            if item.lut_intensity >= 1.0 {
+                filters.push(format!("lut3d=file={file}"));
+            } else {
+                let raw = format!("{output}raw");
+                let copy = format!("{output}copy");
+                let graded = format!("{output}graded");
+                filters.push(format!("format=gbrap,split=2[{raw}][{copy}];[{copy}]lut3d=file={file}[{graded}];[{raw}][{graded}]blend=all_opacity={:.4}", item.lut_intensity));
+            }
+        }
     }
     if item.stabilization.enabled {
         let radius = if item.stabilization.strength < 0.5 {
@@ -473,7 +923,7 @@ fn video_chain(source: &Source<'_>, context: &RenderContext, output: &str) -> St
         ));
     }
     if item.mask.r#type != "none" {
-        filters.push(mask_filter(item));
+        filters.push(mask_filter(item, output));
     }
     let opacity = animation_expression_at(item, Property::Opacity, item.opacity, "T");
     let chroma_opacity = if item.chroma_key.enabled {
@@ -481,9 +931,16 @@ fn video_chain(source: &Source<'_>, context: &RenderContext, output: &str) -> St
     } else {
         1.0
     };
-    filters.push(format!(
-        "geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*({opacity})*{chroma_opacity:.4}'"
-    ));
+    if !item.keyframes.is_empty() {
+        filters.push(format!(
+            "geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*({opacity})*{chroma_opacity:.4}'"
+        ));
+    } else if item.opacity * chroma_opacity < 1.0 {
+        filters.push(format!(
+            "colorchannelmixer=aa={:.6}",
+            item.opacity * chroma_opacity
+        ));
+    }
     if item.transition_in.duration_us > 0 {
         let transition = item.transition_in.duration_us as f64 / 1_000_000.0;
         filters.push(format!("fade=t=in:st=0:d={transition:0.6}:alpha=1"));
@@ -496,10 +953,10 @@ fn video_chain(source: &Source<'_>, context: &RenderContext, output: &str) -> St
         ));
     }
     filters.push(format!("setpts=PTS+{start:0.6}/TB"));
-    format!("[{}:v]{}[{output}]", source.input, filters.join(","))
+    format!("[{input}]{}[{output}]", filters.join(","))
 }
 
-fn audio_chain(source: &Source<'_>, output: &str) -> String {
+fn audio_chain(source: &Source<'_>, input: &str, output: &str) -> String {
     let item = source.item;
     let duration = item.duration_us as f64 / 1_000_000.0;
     let source_span = duration * average_speed(item) as f64;
@@ -541,7 +998,7 @@ fn audio_chain(source: &Source<'_>, output: &str) -> String {
         item.start_us / 1000,
         item.start_us / 1000
     ));
-    format!("[{}:a]{}[{output}]", source.input, filters.join(","))
+    format!("[{input}]{}[{output}]", filters.join(","))
 }
 
 fn atempo_filters(rate: f32) -> Vec<String> {
@@ -671,7 +1128,7 @@ fn effect_filter(effect: &EffectInstance) -> String {
         _ => "null".into(),
     }
 }
-fn mask_filter(item: &TimelineItem) -> String {
+fn mask_filter(item: &TimelineItem, label: &str) -> String {
     let mask = &item.mask;
     let cx = format!("W*{:0.6}", 0.5 + mask.x * 0.5);
     let cy = format!("H*{:0.6}", 0.5 + mask.y * 0.5);
@@ -695,15 +1152,12 @@ fn mask_filter(item: &TimelineItem) -> String {
     } else {
         inside
     };
-    let mut filter =
-        format!("geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if({condition},alpha(X,Y),0)'");
-    if mask.feather > 0.0 {
-        filter.push_str(&format!(
-            ",gblur=sigma={:0.3}:planes=8",
-            mask.feather * 20.0
-        ));
-    }
-    filter
+    let blur = if mask.feather > 0.0 {
+        format!(",gblur=sigma={:.3}", mask.feather * 20.0)
+    } else {
+        String::new()
+    };
+    format!("split=2[{label}rgb][{label}alpha];[{label}alpha]alphaextract,geq=lum='if({condition},lum(X,Y),0)'{blur}[{label}mask];[{label}rgb][{label}mask]alphamerge")
 }
 fn speed_expression(item: &TimelineItem, time: &str) -> String {
     if item.speed_points.is_empty() {
@@ -784,30 +1238,6 @@ fn tracking_expression(item: &TimelineItem, time: &str, horizontal: bool) -> Str
     }
     expression
 }
-fn caption_filters(caption: &Caption) -> Vec<String> {
-    if caption.style.display_mode == "word" && !caption.words.is_empty() {
-        return caption
-            .words
-            .iter()
-            .map(|word| {
-                caption_drawtext(
-                    caption,
-                    &word.text,
-                    word.start_us,
-                    word.end_us,
-                    &caption.style.word_highlight_color,
-                )
-            })
-            .collect();
-    }
-    vec![caption_drawtext(
-        caption,
-        &caption.text,
-        caption.start_us,
-        caption.end_us,
-        &caption.style.color,
-    )]
-}
 fn caption_drawtext(
     caption: &Caption,
     value: &str,
@@ -850,35 +1280,31 @@ fn caption_drawtext(
     } else {
         String::new()
     };
-    format!("drawtext=font='{}':text='{}':fontsize={}:fontcolor={}:borderw={:.2}:bordercolor={}:box=1:boxcolor={}@{:.3}:shadowx={}:shadowy={}:x={}:y={}:enable='between(t,{start:.6},{end:.6})'{}", filter_text(&style.font_family), filter_text(value), font_size, color, style.stroke_width, style.stroke_color, style.background_color, style.background_opacity, if style.shadow { 2 } else { 0 }, if style.shadow { 2 } else { 0 }, x, y, alpha)
+    format!("drawtext=font={}:textfile={}:expansion=none:fontsize={}:fontcolor={}:borderw={:.2}:bordercolor={}:box=1:boxcolor={}@{:.3}:shadowx={}:shadowy={}:x={}:y={}:enable='between(t,{start:.6},{end:.6})'{}", filter_option(&style.font_family), value, font_size, color, style.stroke_width, style.stroke_color, style.background_color, style.background_opacity, if style.shadow { 2 } else { 0 }, if style.shadow { 2 } else { 0 }, x, y, alpha)
 }
-fn filter_text(value: &str) -> String {
-    value
+fn filter_option(value: &str) -> String {
+    let escaped = value
         .replace('\\', "\\\\")
         .replace(':', "\\:")
-        .replace('\'', "\\'")
-        .replace('%', "\\%")
-}
-fn filter_path(value: &str) -> String {
-    value
-        .replace('\\', "/")
-        .replace(':', "\\:")
-        .replace('\'', "\\'")
+        .replace('\'', "\\'");
+    format!("'{}'", escaped.replace('\'', "'\\''"))
 }
 fn check_ffmpeg(output: std::process::Output) -> AppResult<()> {
     if output.status.success() {
         return Ok(());
     }
-    let details = String::from_utf8_lossy(&output.stderr)
-        .lines()
-        .rev()
-        .take(12)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join("\n");
-    Err(AppError::Media(details))
+    let details = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let lower = details.to_ascii_lowercase();
+    let summary = if lower.contains("no space left") || lower.contains("disk full") {
+        "Disk is full"
+    } else if lower.contains("not divisible by 2") {
+        "Size must be even"
+    } else if lower.contains("no such file") {
+        "File not found (see path below)"
+    } else {
+        "FFmpeg could not finish the export"
+    };
+    Err(AppError::Media(format!("{summary}\n{details}")))
 }
 
 #[cfg(test)]
@@ -1018,7 +1444,7 @@ mod tests {
             fps: 30.0,
             duration: 2.0,
         };
-        let filter = compositor_filter(&[source], &context, &[]);
+        let filter = compositor_filter(&[source], &context, vec![], &HashMap::new());
         assert!(filter.contains("reverse"));
         assert!(filter.contains("crop=w='iw*0.800000'"));
         assert!(filter.contains("hflip"));
@@ -1033,6 +1459,53 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_stops_the_active_ffmpeg_child() {
+        let ffmpeg = vendor_binary("ffmpeg");
+        if !ffmpeg.is_file() {
+            return;
+        }
+        let workspace = FilterWorkspace(
+            std::env::temp_dir().join(format!("openframe-cancel-test-{}", Uuid::new_v4())),
+        );
+        fs::create_dir(&workspace.0).unwrap();
+        let registration = RegisteredRender::start(None, None).unwrap();
+        let active = Arc::clone(&registration.job);
+        let path = workspace.0.clone();
+        let worker = std::thread::spawn(move || {
+            let mut command = hidden_command(&ffmpeg);
+            command.args([
+                "-hide_banner",
+                "-v",
+                "error",
+                "-nostdin",
+                "-progress",
+                "pipe:1",
+                "-re",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=64x64:rate=30:duration=12",
+                "-f",
+                "null",
+                "-",
+            ]);
+            run_ffmpeg(command, &path, 12.0, Some(&active))
+        });
+        let started = std::time::Instant::now();
+        while registration.job.child.lock().unwrap().is_none() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(4),
+                "child did not start"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(cancel_job(registration.id.to_string()).unwrap());
+        let error = worker.join().unwrap().unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+        assert!(started.elapsed().as_secs() < 10);
+    }
+
+    #[test]
     fn exports_overlapping_layers_to_playable_mp4() {
         let directory =
             std::env::temp_dir().join(format!("openframe-compositor-test-{}", Uuid::new_v4()));
@@ -1041,7 +1514,7 @@ mod tests {
         let output = directory.join("output.mp4");
         let ffmpeg = vendor_binary("ffmpeg");
         let ffprobe = vendor_binary("ffprobe");
-        let lut_path = directory.join("identity.cube");
+        let lut_path = directory.join("a client's grade.cube");
         fs::write(
             &lut_path,
             "TITLE \"OpenFrame identity\"\nLUT_3D_SIZE 2\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 1 1 1\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n",
@@ -1166,7 +1639,7 @@ mod tests {
         let mut bottom = sample_item("bottom", "asset", "bottom-track", 0);
         bottom.auto_background.enabled = true;
         bottom.auto_background.sampled_color = "#000000".into();
-        let project = Project {
+        let mut project = Project {
             schema_version: 1,
             id: "project".into(),
             name: "Compositor".into(),
@@ -1190,7 +1663,7 @@ mod tests {
                     id: "caption".into(),
                     start_us: 0,
                     end_us: 900_000,
-                    text: "OpenFrame M4".into(),
+                    text: r"Client's edit: C:\shots\clip — 100%".into(),
                     words: Vec::new(),
                     style: Default::default(),
                 }],
@@ -1232,7 +1705,8 @@ mod tests {
             tracking_data: Vec::new(),
             image_guides: Vec::new(),
         };
-        export(&project, &output, &ffmpeg, &ffprobe, None).unwrap();
+        let job = RegisteredRender::start(None, None).unwrap();
+        export(&project, &output, &ffmpeg, &ffprobe, None, Some(&job.job)).unwrap();
         let probe_output = hidden_command(&ffprobe)
             .args(["-v", "error", "-show_streams", "-of", "json"])
             .arg(&output)
@@ -1243,6 +1717,55 @@ mod tests {
         let streams = value["streams"].as_array().unwrap();
         assert!(streams.iter().any(|stream| stream["codec_type"] == "video"));
         assert!(streams.iter().any(|stream| stream["codec_type"] == "audio"));
+        let saved_path = directory.join("backup-check.ofp");
+        let saved = saved_path.to_string_lossy().into_owned();
+        let base_name = project.name.clone();
+        for revision in 0..5 {
+            project.name = format!("Revision {revision}");
+            crate::project::save_project(saved.clone(), project.clone()).unwrap();
+        }
+        for (slot, revision) in [(1, 3), (2, 2), (3, 1)] {
+            let backup: Project = serde_json::from_slice(
+                &fs::read(saved_path.with_extension(format!("backup-{slot}.ofp"))).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(backup.name, format!("Revision {revision}"));
+        }
+        project.name = base_name;
+        let original = fs::read(&output).unwrap();
+        let missing_encoder = directory.join("nonexistent-ffmpeg");
+        assert!(export(&project, &output, &missing_encoder, &ffprobe, None, None).is_err());
+        assert_eq!(fs::read(&output).unwrap(), original);
+        fs::write(&lut_path, "invalid LUT contents").unwrap();
+        assert!(export(&project, &output, &ffmpeg, &ffprobe, None, None).is_err());
+        assert_eq!(fs::read(&output).unwrap(), original);
+        assert!(fs::read_dir(&directory)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.path().to_string_lossy().ends_with(".ffmpeg.log")));
+        assert!(!fs::read_dir(&directory)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.path().to_string_lossy().ends_with(".partial.mp4")));
+
+        project.sequence.width = 64;
+        project.sequence.height = 64;
+        project.sequence.captions.clear();
+        project.sequence.tracks.truncate(1);
+        project.sequence.tracks[0].items = (0..300)
+            .map(|index| {
+                let mut item = sample_item(
+                    &format!("clip-{index}"),
+                    "asset",
+                    "top-track",
+                    index * 40_000,
+                );
+                item.duration_us = 40_000;
+                item
+            })
+            .collect();
+        export(&project, &output, &ffmpeg, &ffprobe, None, None).unwrap();
+        assert!(probe(&output, &ffprobe).unwrap().duration_us >= 11_900_000);
         fs::remove_dir_all(directory).unwrap();
     }
 }

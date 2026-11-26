@@ -5,8 +5,13 @@ use crate::{
 use std::{fs, path::PathBuf};
 
 #[tauri::command]
-pub async fn save_design_file(path: String, bytes: Vec<u8>) -> AppResult<String> {
+pub async fn save_design_file(
+    path: String,
+    bytes: Vec<u8>,
+    app: tauri::AppHandle,
+) -> AppResult<String> {
     let target = PathBuf::from(&path);
+    crate::media::require_selected_media(&app, &target)?;
     let extension = target
         .extension()
         .and_then(|value| value.to_str())
@@ -33,8 +38,9 @@ pub async fn save_design_file(path: String, bytes: Vec<u8>) -> AppResult<String>
 }
 
 #[tauri::command]
-pub async fn read_design_text(path: String) -> AppResult<String> {
+pub async fn read_design_text(path: String, app: tauri::AppHandle) -> AppResult<String> {
     let target = PathBuf::from(path);
+    crate::media::require_selected_media(&app, &target)?;
     let extension = target
         .extension()
         .and_then(|value| value.to_str())
@@ -71,6 +77,7 @@ pub async fn remove_image_background(
         ));
     }
     let source = PathBuf::from(path);
+    crate::media::require_selected_media(&app, &source)?;
     if !source.is_file() {
         return Err(AppError::InvalidInput(
             "The source image does not exist".into(),

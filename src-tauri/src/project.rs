@@ -563,6 +563,33 @@ pub struct Project {
     pub image_guides: Vec<serde_json::Value>,
 }
 
+impl Sequence {
+    fn dimensions_valid(&self) -> bool {
+        let rate = self.frame_rate.numerator as f64 / self.frame_rate.denominator as f64;
+        (16..=8192).contains(&self.width)
+            && (16..=8192).contains(&self.height)
+            && (1.0..=240.0).contains(&rate)
+    }
+
+    fn clamp_dimensions(&mut self) {
+        self.width = self.width.clamp(16, 8192);
+        self.height = self.height.clamp(16, 8192);
+        if !(1.0..=240.0)
+            .contains(&(self.frame_rate.numerator as f64 / self.frame_rate.denominator as f64))
+        {
+            let rate = if self.frame_rate.denominator == 0 {
+                30
+            } else {
+                (self.frame_rate.numerator / self.frame_rate.denominator).clamp(1, 240)
+            };
+            self.frame_rate = Rational {
+                numerator: rate,
+                denominator: 1,
+            };
+        }
+    }
+}
+
 impl Project {
     pub fn validate(&self) -> AppResult<()> {
         if !(1..=2).contains(&self.schema_version) {
@@ -571,12 +598,10 @@ impl Project {
                 self.schema_version
             )));
         }
-        if self.sequence.width == 0
-            || self.sequence.height == 0
-            || self.sequence.frame_rate.denominator == 0
-        {
+        if !self.sequence.dimensions_valid() {
             return Err(AppError::InvalidInput(
-                "The sequence timebase or dimensions are invalid".into(),
+                "Sequence dimensions must be 16–8192 pixels and frame rate must be 1–240 fps"
+                    .into(),
             ));
         }
         if !self.sequences.is_empty() {
@@ -605,9 +630,7 @@ impl Project {
                 ));
             }
             for sequence in &self.sequences {
-                if sequence.width == 0
-                    || sequence.height == 0
-                    || sequence.frame_rate.denominator == 0
+                if !sequence.dimensions_valid()
                     || sequence
                         .parent_sequence_id
                         .as_ref()
@@ -989,29 +1012,28 @@ pub fn save_project(path: String, project: Project) -> AppResult<()> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    let temporary = target.with_extension("ofp.tmp");
-    let backup = target.with_extension("ofp.bak");
+    let temporary = crate::export::RenderArtifact(
+        target.with_extension(format!("ofp.{}.tmp", uuid::Uuid::new_v4())),
+    );
     let bytes = serde_json::to_vec_pretty(&project)?;
     {
-        let mut file = fs::File::create(&temporary)?;
+        let mut file = fs::File::create(&temporary.0)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
     }
     if target.exists() {
-        if backup.exists() {
-            fs::remove_file(&backup)?;
+        let newest = target.with_extension("backup-1.ofp");
+        let previous = target.with_extension("backup-2.ofp");
+        let oldest = target.with_extension("backup-3.ofp");
+        if previous.is_file() {
+            fs::rename(&previous, oldest)?;
         }
-        fs::rename(&target, &backup)?;
-    }
-    if let Err(error) = fs::rename(&temporary, &target) {
-        if backup.exists() {
-            let _ = fs::rename(&backup, &target);
+        if newest.is_file() {
+            fs::rename(&newest, previous)?;
         }
-        return Err(error.into());
+        fs::copy(&target, newest)?;
     }
-    if backup.exists() {
-        fs::remove_file(backup)?;
-    }
+    fs::rename(&temporary.0, target)?;
     Ok(())
 }
 
@@ -1019,19 +1041,19 @@ pub fn save_project(path: String, project: Project) -> AppResult<()> {
 pub fn load_project(path: String, app: tauri::AppHandle) -> AppResult<Project> {
     let target = checked_project_path(&path)?;
     let mut project: Project = serde_json::from_slice(&fs::read(&target)?)?;
+    project.sequence.clamp_dimensions();
+    for sequence in &mut project.sequences {
+        sequence.clamp_dimensions();
+    }
     project.validate()?;
-    project.project_path = Some(target.to_string_lossy().into_owned());
+    project.project_path = (!["backup-1.ofp", "backup-2.ofp", "backup-3.ofp"]
+        .iter()
+        .any(|suffix| target.to_string_lossy().ends_with(suffix)))
+    .then(|| target.to_string_lossy().into_owned());
     for asset in &mut project.assets {
         let source = Path::new(&asset.path);
-        let missing = !source.exists();
-        asset.missing = Some(missing);
-        if !missing {
-            app.asset_protocol_scope()
-                .allow_file(source)
-                .map_err(|error| {
-                    AppError::Media(format!("Could not authorize media preview: {error}"))
-                })?;
-        }
+        asset.missing =
+            Some(!source.is_file() || crate::media::require_selected_media(&app, source).is_err());
     }
     Ok(project)
 }
@@ -1114,6 +1136,11 @@ pub fn discard_recovery(project_id: String, app: tauri::AppHandle) -> AppResult<
 }
 fn checked_project_path(path: &str) -> AppResult<PathBuf> {
     let target = PathBuf::from(path);
+    if !crate::media::local_path(&target) {
+        return Err(AppError::InvalidInput(
+            "Choose a project file on a local drive".into(),
+        ));
+    }
     if target
         .extension()
         .and_then(|value| value.to_str())

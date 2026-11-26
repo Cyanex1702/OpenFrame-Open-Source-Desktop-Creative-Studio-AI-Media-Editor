@@ -22,22 +22,103 @@ pub struct ProbeResult {
     pub codec: Option<String>,
     pub size_bytes: u64,
     pub has_audio: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_path: Option<String>,
 }
 
 #[tauri::command]
 pub async fn probe_media(path: String, app: tauri::AppHandle) -> AppResult<ProbeResult> {
     let source = PathBuf::from(path);
+    require_selected_media(&app, &source)?;
+    let ffprobe = media_binary(&app, "ffprobe");
+    let path = source.clone();
+    let ffmpeg = media_binary(&app, "ffmpeg");
+    let cache = app
+        .path()
+        .app_cache_dir()
+        .map_err(|error| AppError::Io(std::io::Error::other(error)))?
+        .join("proxies-v1");
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let mut info = probe(&path, &ffprobe)?;
+        if info.kind == "image" && info.width.unwrap_or(0).max(info.height.unwrap_or(0)) > 8192 {
+            info.proxy_path = Some(cache_large_preview(&path, &ffmpeg, &ffprobe, &cache)?);
+        }
+        Ok::<_, AppError>(info)
+    })
+    .await
+    .map_err(|error| AppError::Media(error.to_string()))??;
     app.asset_protocol_scope()
         .allow_file(&source)
         .map_err(|error| AppError::Media(format!("Could not authorize media preview: {error}")))?;
-    let ffprobe = media_binary(&app, "ffprobe");
-    tauri::async_runtime::spawn_blocking(move || probe(&source, &ffprobe))
-        .await
-        .map_err(|error| AppError::Media(error.to_string()))?
+    if let Some(proxy) = &result.proxy_path {
+        app.asset_protocol_scope()
+            .allow_file(proxy)
+            .map_err(|error| {
+                AppError::Media(format!("Could not authorize image preview: {error}"))
+            })?;
+    }
+    Ok(result)
+}
+
+fn cache_large_preview(
+    source: &Path,
+    ffmpeg: &Path,
+    ffprobe: &Path,
+    cache: &Path,
+) -> AppResult<String> {
+    let (key, _) = analysis::cache_key(source, "large-image-preview", "1", "max=3840")?;
+    fs::create_dir_all(cache)?;
+    let target = cache.join(format!("{key}.png"));
+    if !target.is_file() || !probe(&target, ffprobe).is_ok_and(|meta| meta.kind == "image") {
+        let partial = crate::export::RenderArtifact(
+            target.with_extension(format!("{}.tmp.png", uuid::Uuid::new_v4())),
+        );
+        let result = hidden_command(ffmpeg)
+            .args([
+                "-hide_banner",
+                "-v",
+                "error",
+                "-nostats",
+                "-y",
+                "-protocol_whitelist",
+                "file,crypto,data",
+                "-i",
+            ])
+            .arg(source)
+            .args([
+                "-vf",
+                "format=rgba,scale=3840:3840:force_original_aspect_ratio=decrease",
+                "-frames:v",
+                "1",
+                "-update",
+                "1",
+            ])
+            .arg(&partial.0)
+            .output()?;
+        if !result.status.success() {
+            return Err(AppError::Media(format!(
+                "Could not create a smaller image preview: {}",
+                String::from_utf8_lossy(&result.stderr)
+            )));
+        }
+        probe(&partial.0, ffprobe)?;
+        fs::rename(&partial.0, &target)?;
+    }
+    Ok(target.to_string_lossy().into_owned())
+}
+
+pub(crate) fn require_selected_media(app: &tauri::AppHandle, path: &Path) -> AppResult<()> {
+    if !local_path(path) || !app.asset_protocol_scope().is_allowed(path) {
+        return Err(AppError::InvalidInput(format!(
+            "Select this local file before use: {}",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 pub fn probe(path: &Path, ffprobe: &Path) -> AppResult<ProbeResult> {
-    if !path.is_file() {
+    if !local_path(path) || !path.is_file() {
         return Err(AppError::InvalidInput(
             "The selected media file does not exist".into(),
         ));
@@ -46,6 +127,8 @@ pub fn probe(path: &Path, ffprobe: &Path) -> AppResult<ProbeResult> {
         .args([
             "-v",
             "error",
+            "-protocol_whitelist",
+            "file,crypto,data",
             "-show_streams",
             "-show_format",
             "-of",
@@ -63,19 +146,28 @@ pub fn probe(path: &Path, ffprobe: &Path) -> AppResult<ProbeResult> {
     let streams = value["streams"]
         .as_array()
         .ok_or_else(|| AppError::Media("FFprobe returned no streams".into()))?;
-    let video = streams
-        .iter()
-        .find(|stream| stream["codec_type"] == "video");
+    let video = streams.iter().find(|stream| {
+        stream["codec_type"] == "video" && stream["disposition"]["attached_pic"].as_u64() != Some(1)
+    });
     let has_audio = streams.iter().any(|stream| stream["codec_type"] == "audio");
     let extension = path
         .extension()
         .and_then(|value| value.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let is_image = matches!(
-        extension.as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tiff"
-    );
+    let format_name = value["format"]["format_name"].as_str().unwrap_or_default();
+    let frame_count = video
+        .and_then(|stream| stream["nb_frames"].as_str())
+        .and_then(|raw| raw.parse::<u64>().ok());
+    let still_container = format_name
+        .split(',')
+        .any(|format| format == "image2" || format.ends_with("_pipe"));
+    let is_image = video.is_some()
+        && (format_name == "gif"
+            || (frame_count.unwrap_or(1) <= 1
+                && (still_container
+                    || (extension == "avif"
+                        && video.is_some_and(|stream| stream["codec_name"] == "av1")))));
     let kind = if is_image {
         "image"
     } else if video.is_some() {
@@ -90,19 +182,102 @@ pub fn probe(path: &Path, ffprobe: &Path) -> AppResult<ProbeResult> {
     let duration = value["format"]["duration"]
         .as_str()
         .and_then(|raw| raw.parse::<f64>().ok())
+        .filter(|duration| duration.is_finite() && *duration > 0.0)
+        .or_else(|| {
+            streams
+                .iter()
+                .filter_map(|stream| stream["duration"].as_str()?.parse::<f64>().ok())
+                .filter(|duration| duration.is_finite() && *duration > 0.0)
+                .reduce(f64::max)
+        })
+        .or_else(|| {
+            (!is_image)
+                .then(|| packet_duration(path, ffprobe))
+                .flatten()
+        })
         .unwrap_or(if is_image { 5.0 } else { 0.0 });
-    let stream = video.or_else(|| streams.first());
+    let stream = video.or_else(|| streams.iter().find(|item| item["codec_type"] == "audio"));
+    let width = stream.and_then(|v| v["width"].as_u64()).map(|v| v as u32);
+    let height = stream.and_then(|v| v["height"].as_u64()).map(|v| v as u32);
+    let orientation = stream.and_then(|v| {
+        v["side_data_list"]
+            .as_array()
+            .and_then(|items| items.iter().find_map(|item| item["rotation"].as_i64()))
+            .or_else(|| v["tags"]["rotate"].as_str()?.parse().ok())
+    });
+    let (width, height) = if orientation.is_some_and(|angle| angle.rem_euclid(180) == 90) {
+        (height, width)
+    } else {
+        (width, height)
+    };
     Ok(ProbeResult {
         kind: kind.into(),
         duration_us: (duration * 1_000_000.0).round() as i64,
-        width: stream.and_then(|v| v["width"].as_u64()).map(|v| v as u32),
-        height: stream.and_then(|v| v["height"].as_u64()).map(|v| v as u32),
+        width,
+        height,
         codec: stream
             .and_then(|v| v["codec_name"].as_str())
             .map(str::to_owned),
         size_bytes: fs::metadata(path)?.len(),
         has_audio,
+        proxy_path: None,
     })
+}
+
+fn packet_duration(path: &Path, ffprobe: &Path) -> Option<f64> {
+    let output = hidden_command(ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file,crypto,data",
+            "-read_intervals",
+            "%+#10000",
+            "-show_packets",
+            "-show_entries",
+            "packet=pts_time,dts_time,duration_time",
+            "-of",
+            "json",
+        ])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(&output.stdout).ok()?;
+    let mut start = f64::INFINITY;
+    let mut end = f64::NEG_INFINITY;
+    for packet in value["packets"].as_array()? {
+        let timestamp = packet["pts_time"]
+            .as_str()
+            .and_then(|value| value.parse::<f64>().ok())
+            .or_else(|| packet["dts_time"].as_str()?.parse().ok());
+        if let Some(timestamp) = timestamp.filter(|value| value.is_finite()) {
+            let duration = packet["duration_time"]
+                .as_str()
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .unwrap_or(0.0);
+            start = start.min(timestamp);
+            end = end.max(timestamp + duration);
+        }
+    }
+    (end > start).then_some(end - start)
+}
+
+pub(crate) fn local_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    if !path.is_absolute() {
+        return false;
+    }
+    match path.components().next() {
+        Some(Component::Prefix(prefix)) => {
+            matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        }
+        Some(Component::RootDir) => !path.to_string_lossy().starts_with("//"),
+        _ => false,
+    }
 }
 
 pub fn media_binary(app: &tauri::AppHandle, program: &str) -> PathBuf {
@@ -151,15 +326,17 @@ fn persist_voice_recording(data: &[u8], extension: &str, directory: &Path) -> Ap
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|error| AppError::InvalidInput(error.to_string()))?
         .as_millis();
-    let path = directory.join(format!("voice-over-{stamp}.{extension}"));
+    let path = directory.join(format!(
+        "voice-over-{stamp}-{}.{extension}",
+        uuid::Uuid::new_v4()
+    ));
     fs::write(&path, data)?;
     Ok(path)
 }
 
 #[tauri::command]
 pub fn save_voice_recording(
-    data: Vec<u8>,
-    extension: String,
+    request: tauri::ipc::Request<'_>,
     app: tauri::AppHandle,
 ) -> AppResult<String> {
     let directory = app
@@ -167,7 +344,17 @@ pub fn save_voice_recording(
         .app_data_dir()
         .map_err(|error| AppError::Io(std::io::Error::other(error)))?
         .join("recordings");
-    let path = persist_voice_recording(&data, &extension, &directory)?;
+    let tauri::ipc::InvokeBody::Raw(data) = request.body() else {
+        return Err(AppError::InvalidInput(
+            "Expected raw recording bytes".into(),
+        ));
+    };
+    let extension = request
+        .headers()
+        .get("x-openframe-extension")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| AppError::InvalidInput("Missing recording format".into()))?;
+    let path = persist_voice_recording(data, extension, &directory)?;
     app.asset_protocol_scope()
         .allow_file(&path)
         .map_err(|error| {

@@ -126,12 +126,13 @@ pub fn model_center_status(app: tauri::AppHandle) -> AppResult<ModelCenterStatus
     Ok(ModelCenterStatus {
         models,
         dependencies: DependencyStatus {
-            ffmpeg_bundled: true,
+            ffmpeg_bundled: crate::media::media_binary(&app, "ffmpeg").is_file(),
             whisper_runtime_installed: runtime.is_file(),
             whisper_runtime_path: runtime
                 .is_file()
                 .then(|| runtime.to_string_lossy().into_owned()),
-            whisper_release_page: "https://github.com/ggml-org/whisper.cpp/releases".into(),
+            whisper_release_page: "https://github.com/ggml-org/whisper.cpp/releases/tag/v1.8.3"
+                .into(),
             models_page: "https://huggingface.co/ggerganov/whisper.cpp".into(),
         },
     })
@@ -162,23 +163,145 @@ pub fn remove_model(model_id: String, app: tauri::AppHandle) -> AppResult<()> {
     Ok(())
 }
 
+const WHISPER_ZIP_SHA256: &str = "d824b1e37599f882b396e73f1ee0bfd5d0529f700314c48311dcbd00b803321d";
+const WHISPER_FILES: &[(&str, &str)] = &[
+    (
+        "ggml-base.dll",
+        "61c9c57f49f380896ed54ed3f71735e10a2d986f482c2b0a55e72b47f731b193",
+    ),
+    (
+        "ggml-cpu.dll",
+        "eb2f1d023e51c40b27463b5ab165600eb48cb60323740f400b1b62e1c8706c56",
+    ),
+    (
+        "ggml.dll",
+        "bcfeaf6e5b59c315fc36e290715aa7a84b22461e968543c13dfcf57df7b1b81d",
+    ),
+    (
+        "SDL2.dll",
+        "de23db1694a3c7a4a735e7ecd3d214b2023cc2267922c6c35d30c7fc7370d677",
+    ),
+    (
+        "whisper-cli.exe",
+        "0ff971e410240a0b97117432d771245698f376e06105c011959d2bfc4bb23311",
+    ),
+    (
+        "whisper.dll",
+        "4037a6567fbb08fc7efda18e4d128a95df9c31ba171af20439d1a93b785d007e",
+    ),
+];
+
+struct RuntimeScratch(PathBuf);
+impl Drop for RuntimeScratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[tauri::command]
-pub fn install_whisper_runtime(path: String, app: tauri::AppHandle) -> AppResult<String> {
+pub async fn install_whisper_runtime(path: String, app: tauri::AppHandle) -> AppResult<String> {
     let source = PathBuf::from(path);
-    if !source.is_file()
-        || source
-            .extension()
-            .and_then(|value| value.to_str())
-            .map(|value| !value.eq_ignore_ascii_case("exe"))
-            .unwrap_or(true)
-    {
+    if !app.asset_protocol_scope().is_allowed(&source) {
         return Err(AppError::InvalidInput(
-            "Choose whisper-cli.exe from an official whisper.cpp Windows release".into(),
+            "Select the runtime using the file picker".into(),
         ));
     }
     let target = runtime_path(&app)?;
-    fs::create_dir_all(target.parent().expect("runtime parent"))?;
-    fs::copy(source, &target)?;
+    tauri::async_runtime::spawn_blocking(move || install_runtime(&source, &target))
+        .await
+        .map_err(|error| AppError::Media(error.to_string()))?
+}
+
+fn verified_runtime_file(path: &std::path::Path, expected: &str) -> AppResult<Vec<u8>> {
+    if !path.is_file() || fs::metadata(path)?.len() > 16 * 1024 * 1024 {
+        return Err(AppError::InvalidInput(format!(
+            "Missing or oversized runtime file: {}",
+            path.display()
+        )));
+    }
+    let bytes = fs::read(path)?;
+    if format!("{:x}", sha2::Sha256::digest(&bytes)) != expected {
+        return Err(AppError::InvalidInput(format!(
+            "SHA-256 did not match Whisper v1.8.3 x64: {}",
+            path.display()
+        )));
+    }
+    Ok(bytes)
+}
+
+fn install_runtime(source: &std::path::Path, target: &std::path::Path) -> AppResult<String> {
+    if !cfg!(windows) {
+        return Err(AppError::InvalidInput(
+            "This runtime installer supports Windows x64".into(),
+        ));
+    }
+    let runtime_dir = target.parent().expect("runtime directory");
+    let model_dir = runtime_dir.parent().expect("model directory");
+    fs::create_dir_all(model_dir)?;
+    let scratch =
+        RuntimeScratch(model_dir.join(format!("runtime-install-{}", uuid::Uuid::new_v4())));
+    fs::create_dir(&scratch.0)?;
+    let staged = scratch.0.join("verified");
+    fs::create_dir(&staged)?;
+    let source_dir = if source
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+    {
+        let archive = scratch.0.join("release.zip");
+        fs::write(&archive, verified_runtime_file(source, WHISPER_ZIP_SHA256)?)?;
+        let system_root = std::env::var_os("SystemRoot")
+            .ok_or_else(|| AppError::Media("Windows system tools are unavailable".into()))?;
+        let tar = PathBuf::from(system_root).join("System32").join("tar.exe");
+        let unpack = crate::media::hidden_command(tar)
+            .args(["-xf"])
+            .arg(archive)
+            .current_dir(&scratch.0)
+            .output()?;
+        if !unpack.status.success() {
+            return Err(AppError::Media(
+                String::from_utf8_lossy(&unpack.stderr).into_owned(),
+            ));
+        }
+        scratch.0.join("Release")
+    } else if source.is_dir() {
+        if source.join("whisper-cli.exe").is_file() {
+            source.to_owned()
+        } else {
+            source.join("Release")
+        }
+    } else {
+        source
+            .parent()
+            .ok_or_else(|| {
+                AppError::InvalidInput("Choose the extracted release or the official ZIP".into())
+            })?
+            .to_owned()
+    };
+    for (name, hash) in WHISPER_FILES {
+        fs::write(
+            staged.join(name),
+            verified_runtime_file(&source_dir.join(name), hash)?,
+        )?;
+    }
+    let result = crate::media::hidden_command(staged.join("whisper-cli.exe"))
+        .arg("--help")
+        .current_dir(&staged)
+        .output()?;
+    let help = String::from_utf8_lossy(&result.stderr);
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    if !result.status.success() || !(help.contains("usage:") || stdout.contains("usage:")) {
+        return Err(AppError::Media(format!("Whisper self-test failed: {help}")));
+    }
+    if runtime_dir.exists() {
+        let backup = scratch.0.join("previous");
+        fs::rename(runtime_dir, &backup)?;
+        if let Err(error) = fs::rename(staged, runtime_dir) {
+            fs::rename(backup, runtime_dir)?;
+            return Err(error.into());
+        }
+    } else {
+        fs::rename(staged, runtime_dir)?;
+    }
     Ok(target.to_string_lossy().into_owned())
 }
 
@@ -206,7 +329,7 @@ fn download_catalog_model(model: CatalogModel, app: &tauri::AppHandle) -> AppRes
     let target = directory.join(model.file_name);
     let temporary = target.with_extension("download");
     let mut response = reqwest::blocking::Client::builder()
-        .user_agent("OpenFrame/0.6.0")
+        .user_agent(concat!("OpenFrame/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|error| AppError::Media(error.to_string()))?
         .get(model.url)
@@ -252,13 +375,33 @@ fn model_directory(app: &tauri::AppHandle) -> AppResult<PathBuf> {
         .join("models")
         .join("whisper"))
 }
-fn runtime_path(app: &tauri::AppHandle) -> AppResult<PathBuf> {
-    Ok(model_directory(app)?.join(format!("whisper-cli{}", std::env::consts::EXE_SUFFIX)))
+pub(crate) fn runtime_path(app: &tauri::AppHandle) -> AppResult<PathBuf> {
+    Ok(model_directory(app)?
+        .join("runtime-v1.8.3")
+        .join(format!("whisper-cli{}", std::env::consts::EXE_SUFFIX)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn installs_verified_release_when_fixture_is_supplied() {
+        let Some(archive) = std::env::var_os("OPENFRAME_WHISPER_TEST_ZIP") else {
+            return;
+        };
+        let root = RuntimeScratch(
+            std::env::temp_dir().join(format!("openframe-whisper-test-{}", uuid::Uuid::new_v4())),
+        );
+        let target = root.0.join("runtime").join("whisper-cli.exe");
+        install_runtime(&PathBuf::from(archive), &target).unwrap();
+        assert!(target.is_file());
+        assert!(target.with_file_name("ggml-cpu.dll").is_file());
+        let tampered = root.0.join("tampered.zip");
+        fs::write(&tampered, b"invalid archive").unwrap();
+        assert!(install_runtime(&tampered, &target).is_err());
+        assert!(target.is_file());
+    }
+
     #[test]
     fn catalog_has_unique_ids_and_pinned_checksums() {
         for (index, model) in MODELS.iter().enumerate() {
