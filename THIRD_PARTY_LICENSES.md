@@ -1,6 +1,6 @@
 # Third-party notices
 
-OpenFrame application source is licensed under MIT. Third-party components retain their own licenses.
+OpenFrame is distributed under the [Community Non-Commercial License v1.0](LICENSE). Third-party components retain their own licenses.
 
 ## FFmpeg 8.1.2 Essentials Build
 
@@ -16,7 +16,7 @@ OpenFrame's Windows package includes the separate `ffmpeg.exe` and `ffprobe.exe`
 
 The complete GPLv3 text and build configuration are installed beside the binaries as `ffmpeg/LICENSE.txt` and `ffmpeg/README.txt`. Checksums for each bundled resource are recorded in `vendor/ffmpeg/SHA256SUMS.txt`.
 
-The executables are invoked as separate processes; they are not linked into the MIT-licensed OpenFrame application. Codec patent considerations are separate from copyright licensing and remain the distributor's responsibility.
+OpenFrame invokes the executables as separate processes. Codec patent considerations are separate from copyright licensing and remain the distributor's responsibility.
 
 ## JavaScript and Rust packages
 

@@ -31,6 +31,7 @@
     "active": true,
     "targets": ["nsis"],
     "publisher": "OpenFrame contributors",
+    "licenseFile": "../LICENSE",
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.ico"],
     "resources": {
       "../vendor/ffmpeg/bin/ffmpeg.exe": "ffmpeg/ffmpeg.exe",
@@ -38,6 +39,7 @@
       "../vendor/ffmpeg/LICENSE": "ffmpeg/LICENSE.txt",
       "../vendor/ffmpeg/README.txt": "ffmpeg/README.txt",
       "../vendor/ffmpeg/SHA256SUMS.txt": "ffmpeg/SHA256SUMS.txt",
+      "../LICENSE": "LICENSE.txt",
       "../THIRD_PARTY_LICENSES.md": "THIRD_PARTY_LICENSES.md"
     },
     "shortDescription": "The free, open-source creative studio.",

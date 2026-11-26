@@ -5,7 +5,7 @@ description = "The free, open-source creative studio."
 authors = ["OpenFrame contributors"]
 edition = "2021"
 rust-version = "1.88"
-license = "MIT"
+license-file = "../LICENSE"
 
 [lib]
 name = "openframe_lib"
