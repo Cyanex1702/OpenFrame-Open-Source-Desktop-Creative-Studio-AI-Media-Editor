@@ -195,10 +195,15 @@ export async function discardRecovery(projectId: string): Promise<void> {
 export async function detectMediaCapabilities(): Promise<MediaCapabilities> { if (!isTauri()) return { filters: [], hardwareEncoders: [], semanticBackgroundModelInstalled: false, transcriptionModelInstalled: false }; return invoke("detect_media_capabilities"); }
 export interface ProxyResult { path: string; sourceFingerprint: string; resolution: 540 | 720 | 960; quality: "small" | "balanced" | "high"; }
 export async function generateProxy(path: string, resolution: 540 | 720 | 960 = 960, quality: "small" | "balanced" | "high" = "balanced"): Promise<ProxyResult> { if (!isTauri()) throw new Error("Proxy generation requires the desktop app."); return invoke("generate_proxy", { path, resolution, quality }); }
+export async function detectScenes(path: string): Promise<number[]> {
+  if (!isTauri()) throw new Error("Scene detection requires the desktop app.");
+  return invoke("detect_scenes", { path });
+}
+
 export async function analyzeMotion(path: string): Promise<MotionPoint[]> { if (!isTauri()) throw new Error("Motion analysis requires the desktop app."); return invoke("analyze_motion", { path }); }
 export async function pickLutFile(): Promise<string | undefined> { if (!isTauri()) return undefined; return await open({ multiple: false, directory: false, filters: [{ name: "3D LUT", extensions: ["cube", "3dl"] }] }) ?? undefined; }
 export async function pickTranscriptionModel(): Promise<string | undefined> { if (!isTauri()) return undefined; return await open({ multiple: false, directory: false, filters: [{ name: "Whisper model", extensions: ["bin", "gguf"] }] }) ?? undefined; }
-export async function transcribeLocal(path: string, modelPath: string, language = "auto", translate = false): Promise<string> { if (!isTauri()) throw new Error("Local transcription requires the desktop app."); return invoke("transcribe_local", { path, modelPath, language, translate }); }
+export async function transcribeLocal(path: string, modelPath: string, language = "auto", translate = false, wordTiming = false): Promise<string> { if (!isTauri()) throw new Error("Local transcription requires the desktop app."); return invoke("transcribe_local", { path, modelPath, language, translate, wordTiming }); }
 export function recentProjects() {
   try { return JSON.parse(localStorage.getItem("openframe.recents") ?? "[]") as Array<{ id: string; name: string; path?: string; modifiedAt: string; width: number; height: number }>; }
   catch { return []; }
@@ -409,4 +414,21 @@ export async function exportProjectWithPlugin(project: OpenFrameProject, pluginI
   const path = await save({ defaultPath: `${safeFileName(project.name)}-${safeFileName(label)}.mp4`, filters: [{ name: "MP4 Video", extensions: ["mp4"] }] });
   if (!path) return null;
   return queueExport("export_project_with_plugin", label, { project: flattenCompoundProject(project), outputPath: path, pluginId, exporterId });
+}
+
+export async function localTextAssist(port: number, model: string, operation: string, input: unknown): Promise<unknown> {
+  if (!isTauri()) throw new Error("Local model tools require the desktop app.");
+  return invoke("local_text_assist", { port, model, operation, input });
+}
+
+export async function generateNarration(port: number, text: string): Promise<MediaAsset> {
+  if (!isTauri()) throw new Error("Piper narration requires the desktop app.");
+  const output = await invoke<{path: string; metadata: ProbeResult}>("generate_narration", { port, text });
+  return { ...output.metadata, id: id("asset"), name: "Piper narration.wav", path: output.path };
+}
+
+export interface ToneSample { luma: number; contrastSpan: number; saturation: number; }
+export async function sampleClipTone(path: string, startUs: number, durationUs: number): Promise<ToneSample> {
+  if (!isTauri()) throw new Error("Color sampling requires the desktop app.");
+  return invoke("sample_clip_tone", { path, startUs, durationUs });
 }

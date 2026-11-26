@@ -397,6 +397,14 @@ pub struct TimelineItem {
     pub source_in_us: i64,
     pub source_out_us: i64,
     pub volume: f32,
+    #[serde(default)]
+    pub speech_cleanup: bool,
+    #[serde(default)]
+    pub restore_video: bool,
+    #[serde(default)]
+    pub interpolate_motion: bool,
+    #[serde(default)]
+    pub duck_role: Option<String>,
     pub opacity: f32,
     #[serde(default)]
     pub position_x: f32,
@@ -699,6 +707,10 @@ impl Project {
                 || item.duration_us <= 0
                 || item.source_in_us < 0
                 || item.source_out_us <= item.source_in_us
+                || item
+                    .duck_role
+                    .as_deref()
+                    .is_some_and(|role| !matches!(role, "speech" | "music"))
                 || !item.volume.is_finite()
                 || !(0.0..=1.5).contains(&item.volume)
                 || !item.opacity.is_finite()
@@ -1050,8 +1062,34 @@ pub fn load_project(path: String, app: tauri::AppHandle) -> AppResult<Project> {
         .iter()
         .any(|suffix| target.to_string_lossy().ends_with(suffix)))
     .then(|| target.to_string_lossy().into_owned());
+    let recordings = app
+        .path()
+        .app_data_dir()
+        .ok()
+        .map(|dir| dir.join("recordings"))
+        .and_then(|dir| dir.canonicalize().ok());
     for asset in &mut project.assets {
         let source = Path::new(&asset.path);
+        let owned_narration = asset.kind == "audio"
+            && source
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.strip_prefix("piper-narration-")
+                        .and_then(|name| name.strip_suffix(".wav"))
+                        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+                })
+            && source
+                .canonicalize()
+                .ok()
+                .as_ref()
+                .and_then(|path| path.parent())
+                .is_some_and(|parent| recordings.as_deref() == Some(parent));
+        if owned_narration {
+            app.asset_protocol_scope()
+                .allow_file(source)
+                .map_err(|error| AppError::Media(error.to_string()))?;
+        }
         asset.missing =
             Some(!source.is_file() || crate::media::require_selected_media(&app, source).is_err());
     }

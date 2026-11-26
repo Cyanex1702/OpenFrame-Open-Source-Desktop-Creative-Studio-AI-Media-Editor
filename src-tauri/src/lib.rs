@@ -4,6 +4,7 @@ mod design;
 mod diagnostics;
 mod error;
 mod export;
+mod local_text;
 mod media;
 mod models;
 mod plugins;
@@ -21,6 +22,8 @@ pub fn run() {
             advanced::detect_media_capabilities,
             advanced::generate_proxy,
             advanced::analyze_motion,
+            advanced::detect_scenes,
+            advanced::sample_clip_tone,
             advanced::transcribe_local,
             analysis::analysis_cache_status,
             analysis::clear_analysis_cache,
@@ -33,6 +36,8 @@ pub fn run() {
             diagnostics::open_logs_folder,
             diagnostics::check_for_updates,
             models::model_center_status,
+            local_text::local_text_assist,
+            local_text::generate_narration,
             models::download_model,
             models::remove_model,
             models::install_whisper_runtime,

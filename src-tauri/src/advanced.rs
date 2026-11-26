@@ -100,6 +100,160 @@ pub async fn generate_proxy(
     })
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToneSample {
+    luma: f64,
+    contrast_span: f64,
+    saturation: f64,
+}
+
+#[tauri::command]
+pub async fn sample_clip_tone(
+    path: String,
+    start_us: i64,
+    duration_us: i64,
+    app: tauri::AppHandle,
+) -> AppResult<ToneSample> {
+    let source = PathBuf::from(path);
+    crate::media::require_selected_media(&app, &source)?;
+    let ffmpeg = media_binary(&app, "ffmpeg");
+    tauri::async_runtime::spawn_blocking(move || {
+        sample_tone(&source, start_us, duration_us, &ffmpeg)
+    })
+    .await
+    .map_err(|error| AppError::Media(error.to_string()))?
+}
+
+fn sample_tone(
+    source: &Path,
+    start_us: i64,
+    duration_us: i64,
+    ffmpeg: &Path,
+) -> AppResult<ToneSample> {
+    let start = format!("{:.6}", start_us.max(0) as f64 / 1_000_000.0);
+    let duration = format!(
+        "{:.6}",
+        duration_us.clamp(250_000, 12_000_000) as f64 / 1_000_000.0
+    );
+    let output = hidden_command(ffmpeg)
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file,crypto,data",
+            "-ss",
+            &start,
+            "-i",
+        ])
+        .arg(source)
+        .args([
+            "-map",
+            "0:V:0",
+            "-t",
+            &duration,
+            "-vf",
+            "fps=4,scale=128:-2,format=yuv420p,signalstats,metadata=mode=print:file=-",
+            "-frames:v",
+            "48",
+            "-an",
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()?;
+    if !output.status.success() {
+        check(output)?;
+        unreachable!();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let median = |name: &str| {
+        let prefix = format!("lavfi.signalstats.{name}=");
+        let mut values = text
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix(&prefix)?.parse::<f64>().ok())
+            .filter(|value| value.is_finite())
+            .collect::<Vec<_>>();
+        values.sort_by(f64::total_cmp);
+        values
+            .get(values.len() / 2)
+            .copied()
+            .ok_or_else(|| AppError::Media("No video frames were available to sample".into()))
+    };
+    Ok(ToneSample {
+        luma: median("YAVG")?,
+        contrast_span: (median("YHIGH")? - median("YLOW")?).max(1.0),
+        saturation: median("SATAVG")?,
+    })
+}
+
+#[tauri::command]
+pub async fn detect_scenes(path: String, app: tauri::AppHandle) -> AppResult<Vec<i64>> {
+    let source = PathBuf::from(path);
+    crate::media::require_selected_media(&app, &source)?;
+    let ffmpeg = media_binary(&app, "ffmpeg");
+    tauri::async_runtime::spawn_blocking(move || find_scene_cuts(&source, &ffmpeg))
+        .await
+        .map_err(|error| AppError::Media(error.to_string()))?
+}
+
+fn find_scene_cuts(source: &Path, ffmpeg: &Path) -> AppResult<Vec<i64>> {
+    let output = hidden_command(ffmpeg)
+        .args([
+            "-hide_banner",
+            "-v",
+            "info",
+            "-nostats",
+            "-protocol_whitelist",
+            "file,crypto,data",
+            "-i",
+        ])
+        .arg(source)
+        .args([
+            "-map",
+            "0:V:0",
+            "-vf",
+            r"scale=320:-2,select=gt(scene\,0.36),showinfo",
+            "-frames:v",
+            "500",
+            "-t",
+            "7200",
+            "-an",
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err(AppError::Media(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ));
+    }
+    let mut cuts = Vec::new();
+    for line in String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter(|line| line.contains("showinfo"))
+    {
+        if let Some(seconds) = line
+            .split_once("pts_time:")
+            .and_then(|(_, tail)| tail.split_whitespace().next())
+            .and_then(|value| value.parse::<f64>().ok())
+        {
+            let timestamp = (seconds * 1_000_000.0).round() as i64;
+            if seconds.is_finite()
+                && seconds > 0.0
+                && cuts
+                    .last()
+                    .is_none_or(|previous| timestamp - previous >= 250_000)
+            {
+                cuts.push(timestamp);
+            }
+        }
+    }
+    Ok(cuts)
+}
+
 #[tauri::command]
 pub async fn analyze_motion(path: String, app: tauri::AppHandle) -> AppResult<Vec<MotionPoint>> {
     let source = PathBuf::from(path);
@@ -116,6 +270,7 @@ pub async fn transcribe_local(
     model_path: String,
     language: Option<String>,
     translate: Option<bool>,
+    word_timing: Option<bool>,
     app: tauri::AppHandle,
 ) -> AppResult<String> {
     let source = PathBuf::from(path);
@@ -139,6 +294,7 @@ pub async fn transcribe_local(
             &whisper,
             &language,
             translate.unwrap_or(false),
+            word_timing.unwrap_or(false),
         )
     })
     .await
@@ -160,6 +316,7 @@ fn transcribe_local_file(
     whisper: &Path,
     language: &str,
     translate: bool,
+    word_timing: bool,
 ) -> AppResult<String> {
     if !source.is_file() {
         return Err(AppError::InvalidInput(
@@ -202,6 +359,9 @@ fn transcribe_local_file(
     command.args(["-l", language]);
     if translate {
         command.arg("-tr");
+    }
+    if word_timing {
+        command.args(["-ml", "1", "-sow"]);
     }
     let output = command
         .arg("-m")
@@ -466,6 +626,46 @@ mod tests {
             .join("bin")
             .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
     }
+    #[test]
+    fn finds_a_hard_cut_in_generated_video() {
+        let ffmpeg = vendor("ffmpeg");
+        if !ffmpeg.is_file() {
+            return;
+        }
+        let video = RenderArtifact(
+            std::env::temp_dir().join(format!("openframe-scenes-{}.mp4", Uuid::new_v4())),
+        );
+        let output = hidden_command(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=black:s=96x64:r=20:d=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=white:s=96x64:r=20:d=1",
+                "-filter_complex",
+                "[0:v][1:v]concat=n=2:v=1:a=0",
+                "-c:v",
+                "libx264",
+            ])
+            .arg(&video.0)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let tone = sample_tone(&video.0, 1_000_000, 1_000_000, &ffmpeg).unwrap();
+        assert!(tone.luma > 220.0);
+        let cuts = find_scene_cuts(&video.0, &ffmpeg).unwrap();
+        assert!(
+            cuts.iter().any(|time| (950_000..=1_050_000).contains(time)),
+            "{cuts:?}"
+        );
+    }
+
     #[test]
     fn detects_bundled_advanced_capabilities() {
         let capabilities = detect_capabilities(&vendor("ffmpeg")).unwrap();

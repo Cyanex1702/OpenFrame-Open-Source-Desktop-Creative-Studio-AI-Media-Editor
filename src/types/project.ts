@@ -273,6 +273,10 @@ export interface TimelineItem {
   sourceInUs: number;
   sourceOutUs: number;
   volume: number;
+  speechCleanup?: boolean;
+  restoreVideo?: boolean;
+  interpolateMotion?: boolean;
+  duckRole?: "speech" | "music";
   opacity: number;
   positionX: number;
   positionY: number;

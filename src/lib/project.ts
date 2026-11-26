@@ -229,7 +229,7 @@ export function splitItem(project: OpenFrameProject, itemId: string, playheadUs:
 function splitOne(item:TimelineItem,playheadUs:number,rightId:string):[TimelineItem,TimelineItem]{
   const offset=playheadUs-item.startUs,sourceOffset=Math.round(offset*item.playbackRate),splitSource=item.reversed?item.sourceOutUs-sourceOffset:item.sourceInUs+sourceOffset,boundary=keyframeAt(item,playheadUs);
   const leftFrames=[...item.keyframes.filter((frame)=>frame.timeUs<offset),{...boundary,id:id("keyframe"),timeUs:offset}],rightFrames=[{...boundary,id:id("keyframe"),timeUs:0},...item.keyframes.filter((frame)=>frame.timeUs>offset).map((frame)=>({...frame,timeUs:frame.timeUs-offset}))];
-  return [{...item,durationUs:offset,sourceInUs:item.reversed?splitSource:item.sourceInUs,sourceOutUs:item.reversed?item.sourceOutUs:splitSource,fadeOutUs:0,transitionOut:defaultTransition(),keyframes:leftFrames},{...item,id:rightId,startUs:playheadUs,durationUs:item.durationUs-offset,sourceInUs:item.reversed?item.sourceInUs:splitSource,sourceOutUs:item.reversed?splitSource:item.sourceOutUs,fadeInUs:0,transitionIn:defaultTransition(),keyframes:rightFrames}];
+  return [{...item,durationUs:offset,sourceInUs:item.reversed?splitSource:item.sourceInUs,sourceOutUs:item.reversed?item.sourceOutUs:splitSource,fadeOutUs:0,transitionOut:defaultTransition(),keyframes:item.keyframes.length?leftFrames:[]},{...item,id:rightId,startUs:playheadUs,durationUs:item.durationUs-offset,sourceInUs:item.reversed?item.sourceInUs:splitSource,sourceOutUs:item.reversed?splitSource:item.sourceOutUs,fadeInUs:0,transitionIn:defaultTransition(),keyframes:item.keyframes.length?rightFrames:[]}];
 }
 
 export function trimItem(project: OpenFrameProject, itemId: string, edge: "start" | "end", deltaUs: number): OpenFrameProject {
@@ -301,10 +301,10 @@ export function removeTimelineRanges(project: OpenFrameProject, itemId: string, 
           durationUs: end - start,
           sourceInUs: item.reversed ? toSource : fromSource,
           sourceOutUs: item.reversed ? fromSource : toSource,
-          fadeInUs: start === item.startUs ? Math.min(item.fadeInUs, end - start) : Math.min(crossfadeUs, (end - start) / 2),
-          fadeOutUs: end === item.startUs + item.durationUs ? Math.min(item.fadeOutUs, end - start) : Math.min(crossfadeUs, (end - start) / 2),
-          transitionIn: start === item.startUs ? { ...item.transitionIn, durationUs: Math.min(item.transitionIn.durationUs, (end - start) / 2) } : defaultTransition(),
-          transitionOut: end === item.startUs + item.durationUs ? { ...item.transitionOut, durationUs: Math.min(item.transitionOut.durationUs, (end - start) / 2) } : defaultTransition(),
+          fadeInUs: start === item.startUs ? Math.min(item.fadeInUs, end - start) : Math.min(crossfadeUs, Math.floor((end - start) / 2)),
+          fadeOutUs: end === item.startUs + item.durationUs ? Math.min(item.fadeOutUs, end - start) : Math.min(crossfadeUs, Math.floor((end - start) / 2)),
+          transitionIn: start === item.startUs ? { ...item.transitionIn, durationUs: Math.min(item.transitionIn.durationUs, Math.floor((end - start) / 2)) } : defaultTransition(),
+          transitionOut: end === item.startUs + item.durationUs ? { ...item.transitionOut, durationUs: Math.min(item.transitionOut.durationUs, Math.floor((end - start) / 2)) } : defaultTransition(),
           keyframes: item.keyframes.filter((frame) => frame.timeUs >= localStart && frame.timeUs <= localEnd).map((frame) => ({ ...frame, timeUs: frame.timeUs - localStart })),
           speedPoints: item.speedPoints.filter((point) => point.timeUs >= localStart && point.timeUs <= localEnd).map((point) => ({ ...point, timeUs: point.timeUs - localStart })),
           linkedItemIds: [],

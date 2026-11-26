@@ -673,7 +673,7 @@ fn compositor_filter(
                 Property::PositionY,
                 source.item.position_y,
                 &local_time
-            ) + &tracking_expression(source.item, &local_time, false)
+            ) + &tracking_expression(source.item, &local_time, false, context.height)
         );
         if source.item.blend_mode == "normal" {
             parts.push(format!("[{previous}][{foreground}]overlay=x='{x}':y='{y}':eof_action=pass:format=auto[{composed}]"));
@@ -702,6 +702,8 @@ fn compositor_filter(
     parts.push(format!("[{previous}]{}[v]", final_filters.join(",")));
 
     let mut audio_labels = Vec::new();
+    let mut speech_labels = Vec::new();
+    let mut music_labels = Vec::new();
     for (index, source) in sources
         .iter()
         .enumerate()
@@ -709,7 +711,30 @@ fn compositor_filter(
     {
         let label = format!("aud{index}");
         parts.push(audio_chain(source, &audio_inputs[&index], &label));
-        audio_labels.push(label);
+        match source.item.duck_role.as_deref() {
+            Some("speech") => speech_labels.push(label),
+            Some("music") => music_labels.push(label),
+            _ => audio_labels.push(label),
+        }
+    }
+    if !speech_labels.is_empty() && !music_labels.is_empty() {
+        for (group, output) in [(&speech_labels, "voice"), (&music_labels, "music")] {
+            let inputs = group
+                .iter()
+                .map(|label| format!("[{label}]"))
+                .collect::<String>();
+            parts.push(format!(
+                "{inputs}amix=inputs={}:normalize=0,apad,atrim=duration={:.6}[{output}]",
+                group.len(),
+                context.duration
+            ));
+        }
+        parts.push("[voice]asplit=2[voice_output][voice_control]".into());
+        parts.push("[music][voice_control]sidechaincompress=threshold=0.035:ratio=8:attack=15:release=350:link=maximum[damped]".into());
+        audio_labels.extend(["voice_output".to_owned(), "damped".to_owned()]);
+    } else {
+        audio_labels.extend(speech_labels);
+        audio_labels.extend(music_labels);
     }
     if audio_labels.is_empty() {
         parts.push(format!(
@@ -809,8 +834,23 @@ fn video_chain(
     let brightness = animation_expression(item, Property::Brightness, item.brightness);
     let contrast = animation_expression(item, Property::Contrast, item.contrast);
     let saturation = animation_expression(item, Property::Saturation, item.saturation);
+    if item.interpolate_motion
+        && source.asset.kind == "video"
+        && item.playback_rate < 1.0
+        && item.freeze_frame_us.is_none()
+    {
+        filters.push(format!("tpad=stop_duration=0.15:stop_mode=clone,minterpolate=fps={:.6}:mi_mode=mci,trim=duration={duration:.6}", context.fps));
+    }
+    if item.restore_video && source.asset.kind == "video" {
+        filters.push("hqdn3d=1.5:1.2:3:2.4".into());
+    }
+    let scaler = if item.restore_video {
+        ":flags=lanczos"
+    } else {
+        ""
+    };
     filters.push(format!(
-        "scale={}:{}:force_original_aspect_ratio=decrease,setsar=1",
+        "scale={}:{}:force_original_aspect_ratio=decrease{scaler},setsar=1",
         context.width, context.height
     ));
     if item.scale != 1.0 || !item.keyframes.is_empty() {
@@ -974,7 +1014,10 @@ fn audio_chain(source: &Source<'_>, input: &str, output: &str) -> String {
     filters.push("asetpts=PTS-STARTPTS".into());
     filters.extend(atempo_filters(average_speed(item)));
     filters.push(format!("atrim=duration={duration:0.6}"));
-    filters.push("aformat=channel_layouts=stereo".into());
+    filters.push("aformat=sample_rates=48000:channel_layouts=stereo".into());
+    if item.speech_cleanup {
+        filters.push("highpass=f=85,afftdn=nr=12:nf=-38,dynaudnorm=f=150:g=5:p=0.8".into());
+    }
     filters.push(format!("volume={:0.6}", item.volume * source.track_gain));
     filters.push(format!(
         "stereotools=balance_out={:.4}",
@@ -1093,11 +1136,11 @@ fn easing_expression(easing: &str, progress: &str) -> String {
         _ => progress.into(),
     }
 }
-fn overlay_x(item: &TimelineItem, _context: &RenderContext) -> String {
+fn overlay_x(item: &TimelineItem, context: &RenderContext) -> String {
     let start = item.start_us as f64 / 1_000_000.0;
     let end = (item.start_us + item.duration_us) as f64 / 1_000_000.0;
     let local_time = format!("(t-{start:.6})");
-    let tracking = tracking_expression(item, &local_time, true);
+    let tracking = tracking_expression(item, &local_time, true, context.width);
     let mut base = format!(
         "(W-w)/2+{}",
         animation_expression_at(item, Property::PositionX, item.position_x, &local_time)
@@ -1211,32 +1254,45 @@ fn average_speed(item: &TimelineItem) -> f32 {
         total / (item.speed_points.len() as f32 + 1.0)
     }
 }
-fn tracking_expression(item: &TimelineItem, time: &str, horizontal: bool) -> String {
-    if !item.motion_tracking.analyzed || item.motion_tracking.points.len() < 2 {
+fn tracking_expression(item: &TimelineItem, time: &str, horizontal: bool, size: u32) -> String {
+    if !item.motion_tracking.analyzed {
         return String::new();
     }
-    let first = &item.motion_tracking.points[0];
-    let base = if horizontal { first.x } else { first.y };
-    let scale = if horizontal { 1920.0 } else { 1080.0 };
-    let mut points = item.motion_tracking.points.clone();
+    let mut points = item
+        .motion_tracking
+        .points
+        .iter()
+        .filter(|point| point.confidence >= 0.2)
+        .collect::<Vec<_>>();
     points.sort_by_key(|point| point.time_us);
-    let mut expression = format!(
-        "+{:.4}",
-        ((if horizontal {
-            points.last().unwrap().x
-        } else {
-            points.last().unwrap().y
-        }) - base)
-            * scale
-    );
-    for point in points.iter().rev() {
-        let value = ((if horizontal { point.x } else { point.y }) - base) * scale;
+    if points.len() < 2 {
+        return String::new();
+    }
+    let axis = |point: &crate::project::TrackingPoint| if horizontal { point.x } else { point.y };
+    let base = axis(points[0]);
+    let offset = |point: &crate::project::TrackingPoint| (axis(point) - base) * size as f32;
+    let stride = (points.len() / 48).max(1);
+    let sampled = points
+        .iter()
+        .step_by(stride)
+        .copied()
+        .chain(points.last().copied())
+        .collect::<Vec<_>>();
+    let mut expression = format!("{:.4}", offset(sampled[sampled.len() - 1]));
+    for pair in sampled.windows(2).rev() {
+        let from = pair[0].time_us as f64 / 1_000_000.0;
+        let to = pair[1].time_us as f64 / 1_000_000.0;
+        if to <= from {
+            continue;
+        }
+        let old = offset(pair[0]);
+        let delta = offset(pair[1]) - old;
         expression = format!(
-            "+if(lt({time}\\,{:.6})\\,{value:.4}\\,0){expression}",
-            point.time_us as f64 / 1_000_000.0
+            r"if(lt({time}\,{to:.6})\,{old:.4}+{delta:.4}*clip(({time}-{from:.6})/{:.6}\,0\,1)\,{expression})",
+            to - from
         );
     }
-    expression
+    format!("+({expression})")
 }
 fn caption_drawtext(
     caption: &Caption,
@@ -1334,6 +1390,10 @@ mod tests {
             duration_us: 1_000_000,
             source_in_us: 0,
             source_out_us: 1_000_000,
+            speech_cleanup: false,
+            restore_video: false,
+            interpolate_motion: false,
+            duck_role: None,
             volume: 0.8,
             opacity: 0.8,
             position_x: 0.0,
@@ -1566,6 +1626,9 @@ mod tests {
             has_audio: Some(true),
         };
         let mut top = sample_item("top", "asset", "top-track", 0);
+        top.restore_video = true;
+        top.speech_cleanup = true;
+        top.duck_role = Some("speech".into());
         top.scale = 0.5;
         top.position_x = 100.0;
         top.blend_mode = "screen".into();
@@ -1637,6 +1700,9 @@ mod tests {
             },
         ];
         let mut bottom = sample_item("bottom", "asset", "bottom-track", 0);
+        bottom.playback_rate = 0.5;
+        bottom.interpolate_motion = true;
+        bottom.duck_role = Some("music".into());
         bottom.auto_background.enabled = true;
         bottom.auto_background.sampled_color = "#000000".into();
         let mut project = Project {

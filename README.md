@@ -104,6 +104,8 @@ flowchart LR
 
 One of OpenFrame's core goals is to make useful AI features available **without requiring users to send their media to a remote API**.
 
+See [Local creative helpers](docs/local-creative-helpers.md) for transcript cuts, scene splitting, beat editing, audio ducking, and optional local Piper and Qwen setup.
+
 ### Local Whisper transcription
 
 OpenFrame integrates with **whisper.cpp** for local speech-to-text transcription. Users can install supported Whisper models and perform transcription directly on their own computer.
