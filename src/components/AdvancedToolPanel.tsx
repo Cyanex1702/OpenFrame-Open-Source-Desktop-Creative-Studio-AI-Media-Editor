@@ -1,17 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import { Captions, Cpu, Download, Gauge, Palette, ScanSearch, Scissors, Upload, WandSparkles } from "lucide-react";
-import { analyzeMotion, detectMediaCapabilities, generateProxy, pickLutFile, pickTranscriptionModel, sampleClipTone, transcribeLocal, type MediaCapabilities } from "../lib/native";
+import { analyzeMotion, detectMediaCapabilities, generateProxy, pickLutFile, pickTranscriptionModel, processVision, sampleClipTone, separateStems, transcribeLocal, type MediaCapabilities, type VisionMode } from "../lib/native";
 import { parseCaptionFile, serializeSrt, serializeVtt } from "../lib/captions";
 import { defaultCaptionStyle, formatTime, id, keyframeAt, SECOND, timelineTimeForSource, touch } from "../lib/project";
 import { runBackgroundTask } from "../lib/jobs";
 import type { Caption, OpenFrameProject, SpeedPoint, TimelineItem } from "../types/project";
 import { TranscriptPanel } from "./TranscriptPanel";
 
-export function AdvancedToolPanel({ tool, project, item, playheadUs, onProject, onItem, onSeek, onStatus }: { tool: string; project: OpenFrameProject; item?: TimelineItem; playheadUs: number; onProject: (project: OpenFrameProject) => void; onItem: (item: TimelineItem) => void; onSeek: (timeUs: number) => void; onStatus: (status: string) => void }) {
+export function AdvancedToolPanel({ tool, project, item, playheadUs, onProject, onItem, onSeek, onStatus, readProject }: { tool: string; project: OpenFrameProject; item?: TimelineItem; playheadUs: number; onProject: (project: OpenFrameProject) => void; onItem: (item: TimelineItem) => void; onSeek: (timeUs: number) => void; onStatus: (status: string) => void; readProject: () => OpenFrameProject | null }) {
   if (tool === "captions") return <CaptionPanel project={project} item={item} playheadUs={playheadUs} onProject={onProject} onStatus={onStatus} />;
   if (tool === "transcript") return <TranscriptPanel project={project} item={item} playheadUs={playheadUs} onProject={onProject} onSeek={onSeek} onStatus={onStatus} />;
   if (!item) return <div className="panel-empty advanced-empty"><ScanSearch size={30} /><strong>Select a video clip</strong><small>Advanced cutout, tracking, speed, color, and proxy controls are clip-specific.</small></div>;
-  return tool === "cutout" ? <CutoutPanel item={item} onItem={onItem} /> : <PerformancePanel project={project} item={item} playheadUs={playheadUs} onProject={onProject} onItem={onItem} onStatus={onStatus} />;
+  return tool === "cutout" ? <CutoutPanel item={item} onItem={onItem} /> : <PerformancePanel project={project} item={item} playheadUs={playheadUs} onProject={onProject} onItem={onItem} onStatus={onStatus} readProject={readProject} />;
 }
 
 function CaptionPanel({ project, item, playheadUs, onProject, onStatus }: { project: OpenFrameProject; item?: TimelineItem; playheadUs: number; onProject: (project: OpenFrameProject) => void; onStatus: (status: string) => void }) {
@@ -48,7 +48,7 @@ function CutoutPanel({ item, onItem }: { item: TimelineItem; onItem: (item: Time
   </div>;
 }
 
-function PerformancePanel({ project, item, playheadUs, onProject, onItem, onStatus }: { project: OpenFrameProject; item: TimelineItem; playheadUs: number; onProject: (project: OpenFrameProject) => void; onItem: (item: TimelineItem) => void; onStatus: (status: string) => void }) {
+function PerformancePanel({ project, item, playheadUs, onProject, onItem, onStatus, readProject }: { project: OpenFrameProject; item: TimelineItem; playheadUs: number; onProject: (project: OpenFrameProject) => void; onItem: (item: TimelineItem) => void; onStatus: (status: string) => void; readProject: () => OpenFrameProject | null }) {
   const [capabilities, setCapabilities] = useState<MediaCapabilities>(); useEffect(() => { void detectMediaCapabilities().then(setCapabilities); }, []);
   const asset = project.assets.find((value) => value.id === item.assetId); const localUs = Math.max(0, Math.min(item.durationUs, playheadUs - item.startUs));
   const addSpeed = () => { const point: SpeedPoint = { id: id("speed"), timeUs: localUs, rate: item.playbackRate, easing: "ease-in-out" }; onItem({ ...item, speedPoints: [...item.speedPoints.filter((value) => Math.abs(value.timeUs - localUs) > 10_000), point].sort((a, b) => a.timeUs - b.timeUs) }); };
@@ -93,7 +93,88 @@ function PerformancePanel({ project, item, playheadUs, onProject, onItem, onStat
     } catch (error) { onStatus("Color sampling failed: " + error); }
   }
 
-  function reframeVertically() {
+  const [visionBusy, setVisionBusy] = useState(false);
+  const [trackingBox, setTrackingBox] = useState<[number, number, number, number]>([.25, .25, .5, .5]);
+
+  async function runStems() {
+    if (!asset || asset.kind === "image" || visionBusy) return;
+    setVisionBusy(true);
+    try {
+      const results = await runBackgroundTask({
+        kind: "media", label: "Separate vocals and backing with Demucs",
+        run: () => separateStems(asset.path, item.sourceInUs, item.sourceOutUs - item.sourceInUs),
+      });
+      const current = readProject();
+      if (!current || current.id !== project.id) return;
+      onProject(touch({ ...current, assets: [...current.assets, ...results] }));
+      onStatus("Vocals and backing stems were added to Media");
+    } catch (error) { onStatus("Stem separation failed: " + error); }
+    finally { setVisionBusy(false); }
+  }
+
+  const visionActions: Record<VisionMode, string> = {
+    face: "Face-aware 9:16", matte: "Remove background", privacy: "Mask faces and plates",
+    track: "Track first-frame box", cotracker: "Track point with CoTracker3", deepfilter: "Clean speech with DeepFilterNet",
+    esrgan: "Upscale 4× with Real-ESRGAN", rife: "Create 2× slow motion with RIFE",
+    dereverb: "Reduce room echo",
+  };
+
+  async function runVision(mode: VisionMode) {
+    if (!asset || ((mode === "deepfilter" || mode === "dereverb") ? asset.kind === "image" : asset.kind !== "video") || visionBusy) return;
+    if ((mode === "esrgan" || mode === "rife") && item.sourceOutUs - item.sourceInUs > 8_000_000) {
+      onStatus("Trim or split the source to a segment of up to eight seconds for GPU video enhancement");
+      return;
+    }
+    if (item.sourceOutUs - item.sourceInUs > 120_000_000) {
+      onStatus("Trim or split the source to a segment of up to two minutes first");
+      return;
+    }
+    if (mode === "cotracker" && item.sourceOutUs - item.sourceInUs > 6_000_000) {
+      onStatus("Trim or split the source to six seconds or less for CoTracker3");
+      return;
+    }
+    setVisionBusy(true);
+    try {
+      const result = await runBackgroundTask({
+        kind: "media", label: visionActions[mode],
+        run: ({ signal }) => { signal.throwIfAborted(); return processVision(asset.path, mode, item.sourceInUs, item.sourceOutUs - item.sourceInUs, mode === "track" || mode === "cotracker" ? trackingBox : undefined); },
+      });
+      const current = readProject();
+      if (!current || current.id !== project.id) return;
+      if (mode === "face") {
+        if (current !== project) { onStatus("The project changed during analysis. Run the face crop again."); return; }
+        if (!result.points?.length) { onStatus("No face or foreground subject detected. Use the tracked-detail or center crop."); return; }
+        let center = { x: result.points[0].x, y: result.points[0].y };
+        const points = result.points.map((point) => {
+          center = { x: center.x * .72 + point.x * .28, y: center.y * .72 + point.y * .28 };
+          return { ...point, ...center, timeUs: timelineTimeForSource(item, item.sourceInUs + point.timeUs) - item.startUs };
+        });
+        reframeVertically(points);
+      } else if (mode === "track" || mode === "cotracker") {
+        if (current !== project) { onStatus("The project changed during tracking. Run the tracker again."); return; }
+        if ((result.points?.length ?? 0) < 2) { onStatus("The tracker lost the subject. Adjust the first-frame box."); return; }
+        const [regionX, regionY, regionWidth, regionHeight] = trackingBox;
+        const points = result.points!.map((point) => ({
+          ...point, timeUs: timelineTimeForSource(item, item.sourceInUs + point.timeUs) - item.startUs,
+        })).sort((a, b) => a.timeUs - b.timeUs);
+        const track = { id: id("tracking"), assetId: asset.id, name: item.name + " object track", regionX, regionY, regionWidth, regionHeight,
+          points, processorId: mode === "cotracker" ? "cotracker3" : "opencv-csrt", processorVersion: "1", createdAt: new Date().toISOString() };
+        onProject(touch({ ...current, trackingData: [...current.trackingData, track] }));
+        onStatus("Object track saved. Attach it to a graphic or another clip in Advanced.");
+      } else if (result.metadata && result.path) {
+        const name = {
+          matte: "Background removed.webm", privacy: "Privacy masked.mp4",
+          deepfilter: "Clean speech.wav", dereverb: "Reduced room echo.wav", esrgan: "Upscaled.mp4", rife: "Slow motion.mp4",
+        }[mode];
+        onProject(touch({ ...current, assets: [...current.assets, { ...result.metadata, id: id("asset"), path: result.path, name }] }));
+        onStatus(mode === "privacy" ? "Privacy derivative added. Review every frame for missed faces or plates before sharing."
+          : name + " added to Media");
+      }
+    } catch (error) { onStatus("Local vision failed: " + error); }
+    finally { setVisionBusy(false); }
+  }
+
+  function reframeVertically(detected = item.motionTracking.points) {
     if (!asset?.width || !asset.height || item.rotation || item.crop.width !== 1 || item.crop.height !== 1 || item.keyframes.length) {
       onStatus("Select an uncropped video clip without transform keyframes for automatic reframing");
       return;
@@ -103,7 +184,7 @@ function PerformancePanel({ project, item, playheadUs, onProject, onItem, onStat
     const cover = Math.max(width / asset.width, height / asset.height);
     const fit = Math.min(width / asset.width, height / asset.height);
     if (cover / fit > 4) { onStatus("This aspect ratio needs more zoom than the editor supports"); return; }
-    const visiblePoints = item.motionTracking.points.filter((point) => point.confidence >= .3 && point.timeUs >= 0 && point.timeUs <= item.durationUs);
+    const visiblePoints = detected.filter((point) => point.confidence >= .3 && point.timeUs >= 0 && point.timeUs <= item.durationUs);
     const stride = Math.max(1, Math.ceil(visiblePoints.length / 48));
     const keyframes = visiblePoints.filter((_, index) => index % stride === 0).map((point) => {
       const position = item.startUs + point.timeUs;
@@ -148,10 +229,47 @@ function PerformancePanel({ project, item, playheadUs, onProject, onItem, onStat
       {look?.clipId === item.id && <><small>Brightness {look.brightness.toFixed(2)} · Contrast {look.contrast.toFixed(2)} · Saturation {look.saturation.toFixed(2)}</small>
         <button className="wide-action" onClick={() => onItem({ ...item, brightness: look.brightness, contrast: look.contrast, saturation: look.saturation })}>Apply color settings</button></>}
     </section>}
+    {asset && asset.kind !== "image" && <section><h3>Audio models</h3>
+      <button className="wide-action" disabled={visionBusy} onClick={() => void runStems()}>Separate vocals and backing</button>
+      <button className="wide-action" disabled={visionBusy} onClick={() => void runVision("deepfilter")}>{visionActions.deepfilter}</button>
+      <button className="wide-action" disabled={visionBusy} onClick={() => void runVision("dereverb")}>{visionActions.dereverb}</button>
+    </section>}
+    {asset?.kind === "video" && <section><h3>Local vision</h3>
+      <div className="advanced-actions">
+        <button disabled={visionBusy} onClick={() => void runVision("face")}>Face-aware 9:16</button>
+        <button disabled={visionBusy} onClick={() => void runVision("matte")}>Remove background</button>
+        <button disabled={visionBusy} onClick={() => void runVision("privacy")}>Mask faces and plates</button>
+      </div>
+      <small>These tools process the selected source segment locally. Review automatic privacy masks before sharing.</small>
+    </section>}
+    {asset?.kind === "video" && <section><h3>GPU video enhancement</h3>
+      <div className="advanced-actions">
+        <button disabled={visionBusy} onClick={() => void runVision("esrgan")}>{visionActions.esrgan}</button>
+        <button disabled={visionBusy} onClick={() => void runVision("rife")}>{visionActions.rife}</button>
+      </div>
+      <small>Trim to eight seconds or less. The result is added to Media as a new clip.</small>
+    </section>}
+    <section><h3>Object tracking</h3>
+      {asset?.kind === "video" && <>
+        <div className="property-grid">{["Left", "Top", "Width", "Height"].map((label, index) => <label key={label}>{label} (%)
+          <input type="number" min="0" max="100" value={Math.round(trackingBox[index] * 100)} onChange={(event) => {
+            const next = [...trackingBox] as typeof trackingBox;
+            next[index] = Number(event.target.value) / 100;
+            setTrackingBox(next);
+          }} />
+        </label>)}</div>
+        <button className="wide-action" disabled={visionBusy} onClick={() => void runVision("track")}>Track first-frame box</button>
+        <button className="wide-action" disabled={visionBusy} onClick={() => void runVision("cotracker")}>{visionActions.cotracker}</button>
+      </>}
+      {!!project.trackingData.length && <label className="select-label">Apply saved motion<select value="" onChange={(event) => {
+        const tracking = project.trackingData.find((value) => value.id === event.target.value);
+        if (tracking) onItem({ ...item, motionTracking: { ...item.motionTracking, analyzed: true, points: tracking.points.filter((point) => point.timeUs <= item.durationUs) } });
+      }}><option value="">Choose a track</option>{project.trackingData.map((tracking) => <option key={tracking.id} value={tracking.id}>{tracking.name}</option>)}</select></label>}
+    </section>
     <section><h3>Export treatments</h3>
       <label className="check-label"><input type="checkbox" checked={!!item.restoreVideo} onChange={(event) => onItem({ ...item, restoreVideo: event.target.checked })} /> Denoise and use Lanczos scaling</label>
       <label className="check-label"><input type="checkbox" checked={!!item.interpolateMotion} onChange={(event) => onItem({ ...item, interpolateMotion: event.target.checked })} /> Interpolate frames for slowed clips</label>
-      {asset?.kind === "video" && <button className="wide-action" onClick={reframeVertically}>Reframe sequence to 9:16</button>}
+      {asset?.kind === "video" && <button className="wide-action" onClick={() => reframeVertically()}>Reframe sequence to 9:16</button>}
       <small>Reframing follows an analyzed detail when available. Otherwise it centers the crop.</small>
     </section>
     <section><h3><Palette size={14} /> Advanced color</h3>{(["exposure", "vibrance", "temperature", "tint", "highlights", "shadows", "whites", "blacks", "fade"] as const).map((key) => <label className="slider-label" key={key}><span>{key} <b>{item.advancedColor[key].toFixed(2)}</b></span><input aria-label={`Advanced ${key}`} type="range" min={key === "exposure" ? -5 : -1} max={key === "exposure" ? 5 : 1} step=".01" value={item.advancedColor[key]} onChange={(event) => onItem({ ...item, advancedColor: { ...item.advancedColor, [key]: Number(event.target.value) } })} /></label>)}<div className="lut-row"><button onClick={async () => { const lutPath = await pickLutFile(); if (lutPath) onItem({ ...item, lutPath }); }}>Choose LUT</button><span title={item.lutPath}>{item.lutPath?.split(/[\\/]/).at(-1) ?? "None"}</span><input aria-label="LUT intensity" type="range" min="0" max="1" step=".01" value={item.lutIntensity} onChange={(event) => onItem({ ...item, lutIntensity: Number(event.target.value) })} /></div></section>

@@ -432,3 +432,16 @@ export async function sampleClipTone(path: string, startUs: number, durationUs: 
   if (!isTauri()) throw new Error("Color sampling requires the desktop app.");
   return invoke("sample_clip_tone", { path, startUs, durationUs });
 }
+
+export interface VisionResponse { path?: string; metadata?: ProbeResult; points?: MotionPoint[]; frames: number; faceFrames: number; }
+export type VisionMode = "face" | "privacy" | "matte" | "track" | "esrgan" | "rife" | "deepfilter" | "cotracker" | "dereverb";
+export async function processVision(path: string, mode: VisionMode, startUs: number, durationUs: number, region?: [number, number, number, number]): Promise<VisionResponse> {
+  if (!isTauri()) throw new Error("Local vision requires the desktop app.");
+  return invoke("vision_analyze", { path, mode, startUs, durationUs, region });
+}
+
+export async function separateStems(path: string, startUs: number, durationUs: number): Promise<MediaAsset[]> {
+  if (!isTauri()) throw new Error("Stem separation requires the desktop app.");
+  const result = await invoke<Array<{ path: string; metadata: ProbeResult; name: string }>>("separate_stems", { path, startUs, durationUs });
+  return result.map(({ path, metadata, name }) => ({ ...metadata, path, name, id: id("asset") }));
+}

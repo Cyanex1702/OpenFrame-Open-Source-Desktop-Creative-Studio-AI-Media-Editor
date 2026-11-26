@@ -9,6 +9,7 @@ mod media;
 mod models;
 mod plugins;
 mod project;
+mod vision;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -22,6 +23,8 @@ pub fn run() {
             advanced::detect_media_capabilities,
             advanced::generate_proxy,
             advanced::analyze_motion,
+            vision::vision_analyze,
+            vision::separate_stems,
             advanced::detect_scenes,
             advanced::sample_clip_tone,
             advanced::transcribe_local,

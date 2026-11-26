@@ -382,18 +382,24 @@ fn export(
         let path = local_media_path(Path::new(&source.asset.path))?;
         source.input = *input_indices.entry(path.clone()).or_insert_with(|| {
             let index = unique_inputs.len();
-            unique_inputs.push((path, source.asset.kind.as_str()));
+            let alpha_vp9 = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix("vision-matte-"))
+                .and_then(|name| name.strip_suffix(".webm"))
+                .is_some_and(|id| Uuid::parse_str(id).is_ok());
+            unique_inputs.push((path, source.asset.kind.as_str(), alpha_vp9));
             index
         });
     }
     if cfg!(windows)
         && unique_inputs
             .iter()
-            .map(|(path, _)| path.to_string_lossy().encode_utf16().count() + 80)
+            .map(|(path, _, _)| path.to_string_lossy().encode_utf16().count() + 80)
             .sum::<usize>()
             > 25_000
     {
-        for (index, (path, _)) in unique_inputs.iter_mut().enumerate() {
+        for (index, (path, _, _)) in unique_inputs.iter_mut().enumerate() {
             let suffix = path
                 .extension()
                 .and_then(|ext| ext.to_str())
@@ -486,7 +492,7 @@ fn export(
             "-filter_complex_threads",
             "2",
         ]);
-        for (path, kind) in &unique_inputs {
+        for (path, kind, alpha_vp9) in &unique_inputs {
             if path
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
@@ -494,6 +500,9 @@ fn export(
                 command.args(["-ignore_loop", "0"]);
             } else if *kind == "image" {
                 command.args(["-framerate", &format!("{fps:.6}")]);
+            }
+            if *alpha_vp9 {
+                command.args(["-c:v", "libvpx-vp9"]);
             }
             command
                 .args(["-protocol_whitelist", "file,crypto,data", "-i"])

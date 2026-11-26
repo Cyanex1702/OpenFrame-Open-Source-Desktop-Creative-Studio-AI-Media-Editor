@@ -1070,22 +1070,39 @@ pub fn load_project(path: String, app: tauri::AppHandle) -> AppResult<Project> {
         .and_then(|dir| dir.canonicalize().ok());
     for asset in &mut project.assets {
         let source = Path::new(&asset.path);
-        let owned_narration = asset.kind == "audio"
-            && source
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| {
-                    name.strip_prefix("piper-narration-")
-                        .and_then(|name| name.strip_suffix(".wav"))
+        let derived_names: &[(&str, &str)] = match asset.kind.as_str() {
+            "audio" => &[
+                ("piper-narration-", ".wav"),
+                ("demucs-vocals-", ".wav"),
+                ("demucs-music-", ".wav"),
+                ("vision-deepfilter-", ".wav"),
+                ("vision-dereverb-", ".wav"),
+            ],
+            "video" => &[
+                ("vision-matte-", ".webm"),
+                ("vision-privacy-", ".mp4"),
+                ("vision-esrgan-", ".mp4"),
+                ("vision-rife-", ".mp4"),
+            ],
+            _ => &[],
+        };
+        let owned_derivative = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                derived_names.iter().any(|(prefix, suffix)| {
+                    name.strip_prefix(prefix)
+                        .and_then(|name| name.strip_suffix(suffix))
                         .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
                 })
+            })
             && source
                 .canonicalize()
                 .ok()
                 .as_ref()
                 .and_then(|path| path.parent())
                 .is_some_and(|parent| recordings.as_deref() == Some(parent));
-        if owned_narration {
+        if owned_derivative {
             app.asset_protocol_scope()
                 .allow_file(source)
                 .map_err(|error| AppError::Media(error.to_string()))?;

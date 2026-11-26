@@ -27,3 +27,18 @@ Run a local Qwen or compatible model that supports JSON output at `/v1/chat/comp
 - **Draft title, description and chapters** uses the selected clip's transcript to prepare editable text. The input is limited to the first 120 caption groups to fit smaller runtimes. Review the wording and chapter selection before publishing.
 
 Neither feature bundles or starts a model server. The default fields are 8080 for the chat endpoint and 5000 for Piper. Use the ports printed by your local servers.
+
+## Local vision, tracking and audio models on Windows
+
+The optional installers are in the repository root. Run the installers for the features you need, open OpenFrame, then select a timeline clip and open **Advanced**. The installers require 64-bit Python 3.12 or 3.13 with the Windows `py` launcher and an internet connection for the initial download. Processing runs locally.
+
+| Installer | What you can do |
+| --- | --- |
+| `Setup-OpenFrame-Vision.bat` | **Face-aware 9:16** sets crop keyframes from the largest detected frontal face, with the matted foreground as a fallback. **Remove background** uses Robust Video Matting to create a transparent VP9 WebM, with the source audio when present. **Mask faces and plates** creates a pixelated copy. **Track first-frame box** follows a user-specified rectangle using OpenCV CSRT. |
+| `Setup-OpenFrame-Tracking.bat` | **Track point with CoTracker3** follows the center of the first-frame box. Set its left, top, width, and height as percentages of the source frame. Select a graphic or another clip and choose **Apply saved motion** to reuse the track. The CPU path handles up to six seconds per run. CoTracker3 is an optional noncommercial provider. [CoTracker license](https://github.com/facebookresearch/co-tracker/blob/82e02e8029753ad4ef13cf06be7f4fc5facdda4d/LICENSE.md) |
+| `Setup-OpenFrame-Stems.bat` | **Separate vocals and backing** uses the Demucs `htdemucs` model to add two WAV files to Media. The CPU installer downloads PyTorch. |
+| `Setup-OpenFrame-Enhancement.bat` | **Clean speech with DeepFilterNet** adds a denoised WAV. **Reduce room echo** uses weighted prediction error to reduce speech reflections in segments of 0.5–30 seconds. Results vary with the room and recording. **Upscale 4× with Real-ESRGAN** restores frames at four times the prepared input dimensions. **Create 2× slow motion with RIFE** interpolates frames and slows accompanying audio. The two video tools use Vulkan and accept segments up to eight seconds. |
+
+The vision and audio processing tools accept segments up to two minutes unless the table lists a smaller limit. Real-ESRGAN prepares input up to 480 pixels on the longest side at 12 fps. RIFE prepares input up to 640 pixels on the longest side at 24 fps. Derived clips appear in Media and leave the source file intact. Move a derivative onto the timeline to use it. For a transparent clip, place the WebM on a video track above the replacement background.
+
+Face and plate masking can miss profiles, occlusions, small plates, or one of several subjects in a frame. Review the entire derivative before publishing sensitive footage. Frames without a detection are pixelated across the full image. CoTracker3 returns the point samples it sees, so review any movement where the subject becomes occluded. For clips with no detectable face or foreground subject, use the tracked-detail or center reframe in Advanced.
